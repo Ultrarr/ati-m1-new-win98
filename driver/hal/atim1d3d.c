@@ -78,6 +78,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define TC_CLAMP_T      (1u << 18)
 #define TC_AGP          (1u << 20)      /* the texels are in AGP memory, of both textures */
 #define TC_FLUSH        (1u << 23)
+#define TC_WHOLE_CACHE  (1u << 30)      /* also the half where the palette is */
 #define TC_C_CLAMP_S    (1u << 24)
 #define TC_C_CLAMP_T    (1u << 25)
 #define TC_SECOND_STW   (1u << 31)
@@ -106,6 +107,7 @@ void *memcpy(void *d, const void *s, size_t n)
 
 /* ------------------------------------------------------------ formats */
 
+#define CI8 2                           /* numbers of colours in a palette */
 typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
 static const FORMAT texture_formats[] = {
     { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
@@ -115,13 +117,16 @@ static const FORMAT texture_formats[] = {
     { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
     { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
     { 8,  0,          0xE0,     0x1C,   0x03,   7 },
+    { 8,  0,          0,        0,      0,      CI8 },
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
 
 static const FORMAT *find_format(const DDPIXELFORMAT *p)
 {
-    if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
+    if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_ZBUFFER))
         return NULL;
+    if (p->dwFlags & DDPF_PALETTEINDEXED8)
+        return p->dwRGBBitCount == 8 ? &texture_formats[NFORMATS - 1] : NULL;
     for (DWORD i = 0; i < NFORMATS; i++) {
         const FORMAT *f = &texture_formats[i];
         if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
@@ -183,12 +188,40 @@ typedef struct {
     BYTE close;                 /* that lie one behind the other */
     BYTE agp;                   /* in AGP memory: offsets from AGP_BASE */
     DWORD ofs[LEVELS];
-    DWORD spare;
+    WORD palette;               /* the number in palettes[], + 1 */
+    BYTE chain[2];              /* where find_chain() last found its copies, + 1; NO_CHAIN; 0: not known */
 } SURF;                         /* 64 bytes */
 #define PAGES 32
 static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGES];
 static SURF surfs[PAGES][256];
 static DWORD tick;
+
+/* The palettes of textures, by the runtime's handles, as the chip has them:
+ * 16 bits a colour and no alpha. Memory that no program needs is never
+ * touched. */
+#define PALETTES 1024
+static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, handle; } palettes[PALETTES];
+static WORD colours_of[PALETTES][256];
+static BYTE slot_of[PALETTES];  /* where in the video memory its image is, + 1 */
+static int npalettes;           /* the used ones are below */
+
+static int palette(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
+{
+    int hole = -1;
+    for (int i = npalettes; i--;) {
+        if (palettes[i].handle == handle && palettes[i].dd == dd && palettes[i].pid == pid)
+            return i;
+        if (!palettes[i].dd)
+            hole = i;
+    }
+    if (hole < 0)
+        hole = npalettes < PALETTES ? npalettes++ : 0;
+    palettes[hole].dd = dd;
+    palettes[hole].pid = pid;
+    palettes[hole].handle = handle;
+    slot_of[hole] = 0;
+    return hole;
+}
 
 static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
 {
@@ -263,7 +296,7 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     DWORD w = l->lpGbl->wWidth, h = l->lpGbl->wHeight, end = 0;
 
     s->lcl = l;
-    s->chip = s->levels = s->close = s->agp = 0;
+    s->chip = s->levels = s->close = s->agp = s->chain[0] = s->chain[1] = 0;
     if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1))
         return;
     s->lw = log2_of(w);
@@ -333,9 +366,13 @@ static LPVIDMEM heap_of(LPDDRAWI_DIRECTDRAW_GBL dd, BOOL nonlocal)
  * its small ones: the light map gets a copy that has them too, in one block
  * in the same kind of memory. Like the texture itself seen from afar, they
  * have every second texel of the level above. With little memory left, the
- * copy starts at half the size. */
-#define CHAINS 64
-static struct { SURF copy; LPDDRAWI_DDRAWSURFACE_LCL of; DWORD lin; LPVIDMEM heap; BOOL old; } chains[CHAINS];
+ * copy starts at half the size.
+ *
+ * The other copies here (wide) are of textures with a palette, in 16 bits a
+ * texel. The chip draws two textures at once only when both have one or
+ * neither, and it has room for one palette. */
+#define CHAINS 128
+static struct { SURF copy; LPDDRAWI_DDRAWSURFACE_LCL of; DWORD lin; LPVIDMEM heap; BOOL old, wide; } chains[CHAINS];
 static BOOL no_chains;          /* the memory was full: not before some is freed */
 
 static void free_chain(int i)
@@ -360,12 +397,17 @@ static BOOL free_chains(void)
     return any;
 }
 
-static int find_chain(const SURF *t)
+#define NO_CHAIN 255
+static int find_chain(SURF *t, BOOL wide)
 {
-    for (int i = 0; i < CHAINS; i++)
-        if (chains[i].of == t->lcl)
-            return i;
-    return -1;
+    int i = t->chain[wide] - 1;
+    if (i == NO_CHAIN - 1 || (i >= 0 && chains[i].of == t->lcl && chains[i].wide == wide))
+        return i == NO_CHAIN - 1 ? -1 : i;
+    for (i = 0; i < CHAINS; i++)
+        if (chains[i].of == t->lcl && chains[i].wide == wide)
+            break;
+    t->chain[wide] = i < CHAINS ? (BYTE)(i + 1) : NO_CHAIN;
+    return i < CHAINS ? i : -1;
 }
 
 /* Textures are placed here and not by DDRAW: the chip wants each level at a
@@ -582,6 +624,11 @@ static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
             pages[i].dd = NULL;
             pages[i].used = 0;
         }
+    for (int i = 0; i < npalettes; i++)
+        if (palettes[i].dd == d->pDDLcl && palettes[i].pid == pid)
+            palettes[i].dd = NULL;
+    while (npalettes && !palettes[npalettes - 1].dd)
+        npalettes--;
     d->ddRVal = DD_OK;
     return HANDLED;
 }
@@ -627,6 +674,105 @@ void leave_3d(void)
     owner = NULL;
 }
 
+/* The chip has room for one palette, in one half of its texture cache, and
+ * it gets there as texels do: the scaler reads the image of one, 32 bytes a
+ * pixel, and writes nothing. It waits its turn among the triangles, so that
+ * nobody has to wait for the engine. These are the values of ATI's DirectX
+ * 5 driver, as 86Box's doc/hardware/ati-ragepro-palettes.md gives them. */
+static DWORD target_widths, depth_place;        /* for the surfaces drawn to */
+static int loaded;              /* the palette in the chip, + 1 */
+static int slot_has[M1_MOST_PALETTES];       /* the palettes whose images are in the video memory, + 1 */
+static BYTE slot_read[M1_MOST_PALETTES];     /* the engine may still have to read it */
+static int next_slot;
+
+/* a mode was set: the video memory and the chip have others */
+void palettes_lost(void)
+{
+    loaded = 0;
+    memset(slot_has, 0, sizeof slot_has);
+    memset(slot_of, 0, sizeof slot_of);
+}
+
+static void palette_gone(int n)
+{
+    if (slot_of[n])
+        slot_has[slot_of[n] - 1] = 0;
+    slot_of[n] = 0;
+    if (loaded == n + 1)
+        loaded = 0;
+}
+
+static DWORD palette_image(int n)
+{
+    int s = slot_of[n] - 1;
+    DWORD at = m1->vram - M1_PALETTE_ROOM(m1);
+    volatile DWORD *to;
+    const WORD *c = colours_of[n];
+
+    if (s < 0) {
+        s = next_slot;
+        next_slot = (next_slot + 1) % (int)M1_PALETTES(m1);
+        if (slot_read[s]) {
+            submit();
+            engine_wait();
+            memset(slot_read, 0, sizeof slot_read);
+        }
+        if (slot_has[s])
+            slot_of[slot_has[s] - 1] = 0;
+        slot_has[s] = n + 1;
+        slot_of[n] = (BYTE)(s + 1);
+        to = (volatile DWORD *)(m1->fb_lin + at + (DWORD)s * 2048);
+        for (int i = 0; i < 128; i++) {
+            DWORD low = c[i] * 0x10001u, high = c[i + 128] * 0x10001u;
+            to[2 * i] = to[2 * i + 257] = low;
+            to[2 * i + 1] = to[2 * i + 256] = high;
+        }
+    }
+    slot_read[s] = 1;
+    return at + (DWORD)s * 2048;
+}
+
+static const BYTE lost[] = { WIDTHS, SCALE3D, ZCNTL, ALPHA, KEY, DIRS, TEXCNTL, TEXOFS, TEXOFS + 7, TEXOFS + 8 };
+
+static void load_palette(int n)
+{
+    DWORD at;
+    if (!n || loaded == n || !M1_HAS_ROOM(m1))
+        return;
+    at = palette_image(n - 1);
+    need(26);
+    put(R_DP_SRC, 0x505);
+    put(R_DST_CNTL, 0x8E023);
+    put(R_DP_PIX_WIDTH, 8u << 28 | (target_widths ? target_widths : 0x40404));
+    put(R_DP_WRITE_MASK, 0);
+    put(R_Z_CNTL, 0);
+    put(R_ALPHA_TST_CNTL, 0);
+    put(R_CLR_CMP_CNTL, 0);
+    put(R_SC_LEFT_RIGHT, 4095u << 16);
+    put(R_SC_TOP_BOTTOM, 16383u << 16);
+    put(R_SCALE_3D_CNTL, 0x40);
+    put(R_TEX_CNTL, TC_WHOLE_CACHE | TC_FLUSH);
+    put(R_SCALE_OFF, at + 4);
+    put(R_SCALE_PITCH, 0x3FC);
+    put(R_SCALE_WIDTH, 0x400);
+    put(R_SCALE_HEIGHT, 2);
+    put(R_SCALE_X_INC, 32u << 16);
+    put(R_SCALE_Y_INC, 1u << 16);
+    put(R_SCALE_HACC, 0);
+    put(R_SCALE_VACC, 0x8000);
+    put(R_DST_Y_X, 0);
+    put(R_DST_HEIGHT_WIDTH, 32u << 16 | 1);     /* starts it */
+    put(R_DP_WRITE_MASK, 0xFFFFFFFF);
+    put(R_TEX_CNTL, TC_FLUSH);
+    if (in_3d) {
+        put(R_SC_LEFT_RIGHT, held[SC_X]);
+        put(R_SC_TOP_BOTTOM, held[SC_Y]);
+    }
+    for (unsigned i = 0; i < sizeof lost; i++)
+        known &= ~(1u << lost[i]);
+    loaded = n;
+}
+
 /* ------------------------------------------------- states to registers */
 
 /* how vertices are taken and sent */
@@ -655,7 +801,6 @@ static DWORD fvf, stride;       /* of the vertices at hand */
 static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
 static DWORD filling;           /* they are set for clear_rect() with so many bytes a pixel; 0: not */
 static BOOL moved;              /* also where they draw: the surfaces or the viewport */
-static DWORD target_widths, depth_place;        /* for the surfaces drawn to */
 static SURF *bound;             /* the only texture, when another like it can take its place */
 static DWORD at_target, at_depth;       /* where the surfaces drawn to were */
 
@@ -917,6 +1062,8 @@ static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *
     DWORD cntl = 0, low, size = 0;
 
     *widths |= (DWORD)t->chip << 28;
+    if (!npalettes)
+        cntl = TC_WHOLE_CACHE;
     if (t->agp)
         cntl |= TC_AGP;
     if (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
@@ -955,8 +1102,9 @@ static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *
     *r3 |= levels(s, t, low, size);
 
     if (c->rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
-        set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
-        set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 7 ? 0xFF : 0xFFFF);
+        DWORD key = t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue;
+        set(KEYCLR, t->palette && t->chip != CI8 ? colours_of[t->palette - 1][key & 255] : key);
+        set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 7 || t->chip == CI8 ? 0xFF : 0xFFFF);
         set(KEY, 2u << 24 | 5);         /* texels equal to it are not drawn */
     } else
         set(KEY, 0);
@@ -990,13 +1138,15 @@ void texels_change(DWORD lin)
 
 static SURF *shadow(SURF *t)
 {
-    DWORD bytes = 0, start, bits = t->chip == 7 ? 1 : t->chip == 6 ? 4 : 2;
+    DWORD bytes = 0, start, bits = t->chip == 7 || t->chip == CI8 ? 1 : t->chip == 6 ? 4 : 2;
     int from = 0, levels = 0;
     SURF *c;
 
     for (int i = 0; i < nshadows; i++)
         if (shadows[i].of == t)
             return &shadows[i].copy;
+    if (!M1_HAS_ROOM(m1))
+        return NULL;
     /* without its largest levels, if they are too large */
     for (int n = t->levels - 1; n >= 0; n--) {
         DWORD w = t->lw > n ? 1u << (t->lw - n) : 1, h = t->lh > n ? 1u << (t->lh - n) : 1;
@@ -1022,7 +1172,7 @@ static SURF *shadow(SURF *t)
     c->lw = t->lw > from ? t->lw - from : 0;
     c->lh = t->lh > from ? t->lh - from : 0;
     c->size = t->size - from;
-    start = m1->vram - M1_SHADOWS + shadow_used;
+    start = m1->vram - M1_PALETTE_ROOM(m1) - M1_SHADOWS + shadow_used;
     shadow_used += bytes;
     c->levels = c->close = 0;
     for (int n = 0; n < levels; n++) {
@@ -1068,7 +1218,7 @@ static void shrink_blt(const SURF *n, const SURF *t, DWORD bytes)
         int lw = n->lw > l ? n->lw - l : 0, lh = n->lh > l ? n->lh - l : 0;
         RECT s = { 0, 0, 1 << fw, 1 << fh }, d = { 0, 0, 1 << lw, 1 << lh };
         if (lw >= 3) {
-            stretch(place(m1->fb_lin + n->ofs[l], bytes << lw, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL);
+            stretch(place(m1->fb_lin + n->ofs[l], bytes << lw, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL, 0);
             from = n->ofs[l];
             fw = lw;
             fh = lh;
@@ -1082,7 +1232,7 @@ static void shrink_blt(const SURF *n, const SURF *t, DWORD bytes)
             d.bottom = 1;
             s.top = y << (fh - lh);
             s.bottom = s.top + 1;
-            stretch(place(m1->fb_lin + (row & ~7u), 64 * bytes, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL);
+            stretch(place(m1->fb_lin + (row & ~7u), 64 * bytes, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL, 0);
         }
     }
 }
@@ -1117,9 +1267,9 @@ static void make_chain(const CONTEXT3D *c, const PLANS *p)
 
     if (p->colour.second == D3DTOP_DISABLE || c->tss[0][D3DTSS_MIPFILTER] <= D3DTFP_NONE)
         return;
-    if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || t2->chip == 7)
+    if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || t2->chip == 7 || t2->chip == CI8)
         return;
-    i = find_chain(t2);
+    i = find_chain(t2, FALSE);
     if (i >= 0 && !chains[i].old)
         return;
     bytes = t2->chip == 6 ? 4 : 2;
@@ -1143,6 +1293,8 @@ static void make_chain(const CONTEXT3D *c, const PLANS *p)
         chains[i].heap = heap;
         chains[i].lin = lin;
         chains[i].of = t2->lcl;
+        t2->chain[0] = (BYTE)(i + 1);
+        chains[i].wide = FALSE;
     }
     chains[i].old = 0;
     texels_changed = 1;
@@ -1157,6 +1309,94 @@ static void make_chain(const CONTEXT3D *c, const PLANS *p)
     submit();
     engine_wait();
     shrink(n, t2, (const BYTE *)(t2->ofs[0] - agp.ofs + agp.lin), (BYTE *)chains[i].lin, bytes);
+}
+
+/* The 16-bit copy of a texture that has a palette, new or brought up to
+ * date by the chip; the texture itself when it has none; NULL: no memory.
+ * Narrow levels come from the last one that is wide enough for the engine. */
+static SURF *wide(const CONTEXT3D *c, SURF *t)
+{
+    ALIGNMENT a = { 8, 8, { 0, 0 } };
+    const SURF *src;
+    SURF *n;
+    DWORD from;
+    int i, fw, fh;
+
+    if (t->chip != CI8)
+        return t;
+    if (!t->palette || t->lw < 3)
+        return NULL;
+    i = find_chain(t, TRUE);
+    if (i >= 0 && !chains[i].old && chains[i].copy.palette == t->palette)
+        return &chains[i].copy;
+    if (i < 0) {
+        LPVIDMEM heap = heap_of(c->dd->lpGbl, FALSE);
+        DWORD lin;
+        if (no_chains || !heap)
+            return NULL;
+        for (i = 0; i < CHAINS && chains[i].of; i++)
+            ;
+        if (i == CHAINS)
+            return NULL;
+        n = &chains[i].copy;
+        lin = HeapVidMemAllocAligned(heap, lay_out(n, t, 0, 2), 1, &a, NULL);
+        if (!lin) {
+            no_chains = 1;
+            return NULL;
+        }
+        for (int l = 0; l < n->levels; l++)
+            n->ofs[l] += lin - m1->fb_lin;
+        n->chip = 4;
+        n->agp = 0;
+        chains[i].heap = heap;
+        chains[i].lin = lin;
+        chains[i].of = t->lcl;
+        t->chain[1] = (BYTE)(i + 1);
+        chains[i].wide = TRUE;
+    }
+    n = &chains[i].copy;
+    n->palette = t->palette;
+    chains[i].old = 0;
+    texels_changed = 1;
+    src = t->agp ? shadow(t) : t;       /* the scaler reads no AGP memory */
+    if (!src || src->lw < 3)
+        return NULL;
+    if (in_3d)
+        leave_3d();
+    load_palette(t->palette);
+    from = src->ofs[0];
+    fw = src->lw;
+    fh = src->lh;
+    for (int l = 0; l < n->levels; l++) {
+        int lw = n->lw > l ? n->lw - l : 0, lh = n->lh > l ? n->lh - l : 0;
+        int k = l - (t->size - src->size);      /* the same level there */
+        RECT s = { 0, 0, 1 << fw, 1 << fh }, d = { 0, 0, 1 << lw, 1 << lh };
+        if (lw >= 3 && k >= 0 && k < src->levels) {
+            from = src->ofs[k];
+            s.right = 1 << (fw = lw);
+            s.bottom = 1 << (fh = lh);
+        }
+        if (lw >= 3) {
+            stretch(place(m1->fb_lin + n->ofs[l], 2u << lw, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, CI8);
+            continue;
+        }
+        for (int y = 0; y < 1 << lh; y++) {
+            DWORD row = n->ofs[l] + (2u * (DWORD)y << lw);
+            d.left = (LONG)((row & 7) / 2);
+            d.right = d.left + (1 << lw);
+            d.bottom = 1;
+            s.top = fh > lh ? y << (fh - lh) : y;
+            s.bottom = s.top + 1;
+            stretch(place(m1->fb_lin + (row & ~7u), 128, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, CI8);
+        }
+    }
+    return n;
+}
+
+/* Two textures of which one has a palette of its own: both as 16 bits. */
+static BOOL differ(const SURF *t, const SURF *t2)
+{
+    return (t->chip == CI8 || t2->chip == CI8) && (t->chip != t2->chip || t->palette != t2->palette);
 }
 
 /* DDRAW reserved the AGP heap: after each mode set */
@@ -1197,6 +1437,11 @@ static BOOL retexture(const CONTEXT3D *c)
     if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha ||
         t->agp != old->agp)
         return FALSE;
+    if (t->chip == CI8 && loaded != t->palette) {
+        load_palette(t->palette);
+        for (unsigned i = 0; i < sizeof lost; i++)
+            set(lost[i], held[lost[i]]);
+    }
     set(SCALE3D, (held[SCALE3D] & ~(S3_NO_MIPS | S3_MIN(3))) |
                  levels(c->tss[0], t, (DWORD)(t->size - (t->levels - 1)), 0));
     bound = t;
@@ -1259,12 +1504,25 @@ static BOOL prepare(CONTEXT3D *c)
     const DWORD *rs = c->rs;
     DWORD widths, r3, zc = 0, at, cntl = 0;
     BOOL blend, fog, atest;
-    SURF *t, *t2 = NULL;
+    SURF *t, *t2 = NULL, *w = NULL, *w2 = NULL;
+    static SURF cut;
     PLANS p;
     int first;
 
     plan(c, &p);
     make_chain(c, &p);
+    first = p.colour.tex;
+    t = p.t[first];
+    if (p.colour.second != D3DTOP_DISABLE && differ(t, p.t[1])) {
+        w = wide(c, t);
+        w2 = w ? wide(c, p.t[1]) : NULL;
+        if (w2 && w != t) {             /* no more levels than the program gave */
+            cut = *w;
+            if (cut.levels > t->levels)
+                cut.levels = t->levels;
+            w = &cut;
+        }
+    }
     if (!in_3d) {
         in_3d = 1;
         known = 0;
@@ -1275,6 +1533,8 @@ static BOOL prepare(CONTEXT3D *c)
     owner = c;
     filling = 0;
     bound = NULL;
+    if (t && t->chip == CI8 && !w2)
+        load_palette(t->palette);
     widths = target_widths;
     set(SRC, 5 << 8 | 5);               /* colours from the 3D pipe */
     set(MIX, 7 << 16 | 7);
@@ -1307,8 +1567,6 @@ static BOOL prepare(CONTEXT3D *c)
     vs.specular = rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular;
     vs.fogged = fog && blend;           /* the chip fogs or blends */
 
-    first = p.colour.tex;
-    t = p.t[first];
     r3 = light(c, &p, t, blend || atest);
     if (r3 & S3_TEXTURE && !(r3 & (S3_SHADE & ~S3_TEXTURE))) {
         DWORD op = p.colour.second;
@@ -1317,8 +1575,13 @@ static BOOL prepare(CONTEXT3D *c)
         vs.ouv = uv_offset((int)n);
         if (op != D3DTOP_DISABLE)
             t2 = p.t[1];
+        if (t2 && differ(t, t2)) {
+            t2 = w2;
+            if (w2)
+                t = w;
+        }
         if (t2 && t->levels > 1 && c->tss[0][D3DTSS_MIPFILTER] > D3DTFP_NONE) {
-            int i = find_chain(t2);
+            int i = find_chain(t2, FALSE);
             if (i >= 0 && !chains[i].old)
                 t2 = &chains[i].copy;
         }
@@ -2178,6 +2441,16 @@ static BOOL is_old_state(DWORD s)
            s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND;
 }
 
+static void new_colours(int n, DWORD first, DWORD count, const BYTE *rgbx)
+{
+    palette_gone(n);
+    for (int i = 0; i < CHAINS; i++)
+        if (chains[i].of && chains[i].wide && chains[i].copy.palette == n + 1)
+            chains[i].old = 1;
+    for (; count && first < 256; count--, first++, rgbx += 4)
+        colours_of[n][first] = (WORD)(rgbx[0] >> 3 << 11 | rgbx[1] >> 2 << 5 | rgbx[2] >> 3);
+}
+
 static PARSE_UNKNOWN parse_unknown;
 
 #define READY() \
@@ -2315,11 +2588,25 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_ZRANGE:
         case D3DDP2OP_SETPRIORITY:
         case D3DDP2OP_SETTEXLOD:
-        case D3DDP2OP_UPDATEPALETTE:
             q += n * 8;
             break;
+        case D3DDP2OP_UPDATEPALETTE:
+            for (i = 0; i < n; i++) {
+                const D3DHAL_DP2UPDATEPALETTE *s = (const D3DHAL_DP2UPDATEPALETTE *)q;
+                q = (const BYTE *)(s + 1);
+                new_colours(palette(c->dd, c->pid, s->dwPaletteHandle), s->wStartIndex, s->wNumEntries, q);
+                q += s->wNumEntries * 4;
+            }
+            stale = STALE;
+            break;
         case D3DDP2OP_SETPALETTE:
-            q += n * sizeof(D3DHAL_DP2SETPALETTE);
+            for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2SETPALETTE)) {
+                const D3DHAL_DP2SETPALETTE *s = (const D3DHAL_DP2SETPALETTE *)q;
+                SURF *t = find_surf(c->dd, c->pid, s->dwSurfaceHandle);
+                if (t)
+                    t->palette = s->dwPaletteHandle ? (WORD)(palette(c->dd, c->pid, s->dwPaletteHandle) + 1) : 0;
+            }
+            stale = STALE;
             break;
         case D3DDP2OP_CLEAR:
             clear(c, (const D3DHAL_DP2CLEAR *)q, n);
@@ -2692,6 +2979,7 @@ void d3d_init(M1CB32 *cb)
     make_plans();
     agp.size = 0;
     texels_change(0);
+    palettes_lost();
     for (DWORD i = 0; i < NFORMATS; i++) {
         const FORMAT *f = &texture_formats[i];
         DDSURFACEDESC *s = &formats[i];
@@ -2699,7 +2987,7 @@ void d3d_init(M1CB32 *cb)
         s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
         s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
         s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0);
+        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0) | (f->chip == CI8 ? DDPF_PALETTEINDEXED8 : 0);
         s->ddpfPixelFormat.dwRGBBitCount = f->bits;
         s->ddpfPixelFormat.dwRBitMask = f->r;
         s->ddpfPixelFormat.dwGBitMask = f->g;

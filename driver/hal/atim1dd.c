@@ -53,6 +53,7 @@ void engine_take(void)
         wr(R_GEN_TEST_CNTL, rd(R_GEN_TEST_CNTL) | GUI_ENGINE_ENABLE);
         bm_start();
         agp_start();
+        palettes_lost();
     }
     room = 0;
     m1->owner = OWNER_HAL;
@@ -220,13 +221,17 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 
 /* A copy to another size, each pixel from the nearest one. key: the source
  * colour that is not drawn. The chip counts source pixels with 12 bits of
- * fraction. TRUE: done, or nothing to do. */
-BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key)
+ * fraction. code: the format of the source when it has 8 bits a pixel; or 0.
+ * TRUE: done, or nothing to do. */
+BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key,
+             DWORD code)
 {
     DWORD w = (DWORD)(to->right - to->left), h = (DWORD)(to->bottom - to->top);
     DWORD sw = (DWORD)(from->right - from->left), sh = (DWORD)(from->bottom - from->top);
-    DWORD at = lin + (DWORD)from->top * pitch + (DWORD)from->left * bytes - m1->fb_lin;
-    DWORD skip = (at & 7) / bytes, xinc, yinc, xs, ys, code = bytes == 2 ? 4 : 6;
+    DWORD each = code ? 1 : bytes;
+    DWORD at = lin + (DWORD)from->top * pitch + (DWORD)from->left * each - m1->fb_lin;
+    DWORD skip = (at & 7) / each, xinc, yinc, xs, ys;
+    DWORD format = code ? code : bytes == 2 ? 4 : 6;
 
     if (bytes == 1 || !sw || !sh || sw > 4000 || sh > 4000 || w > 4000 || h > 4000)
         return FALSE;
@@ -246,7 +251,7 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
                 t.bottom = (t.top = to->top + (LONG)i) + 1;
                 f.bottom = (f.top = from->top + (LONG)((2 * i + 1) * sh / (2 * h))) + 1;
             }
-            if (!stretch(dop, bytes, &t, lin, pitch, &f, key))
+            if (!stretch(dop, bytes, &t, lin, pitch, &f, key, code))
                 return FALSE;
         }
         return TRUE;
@@ -257,13 +262,13 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
     need(22);
     if (!bm)
         m1->busy = 1;
-    put(R_DP_PIX_WIDTH, pix_width(bytes) | code << 28);
+    put(R_DP_PIX_WIDTH, pix_width(bytes) | format << 28);
     put(R_DP_MIX, 7 << 16 | 3);
     put(R_DP_SRC, 5 << 8);                          /* the scaler */
     put(R_DST_OFF_PITCH, dop);
     put(R_SCALE_3D_CNTL, SCALE_NEAREST);
     put(R_SCALE_OFF, at & ~7u);
-    put(R_SCALE_PITCH, pitch / bytes);
+    put(R_SCALE_PITCH, pitch / each);
     put(R_SCALE_WIDTH, sw + skip);
     put(R_SCALE_HEIGHT, sh);
     put(R_SCALE_X_INC, xinc);
@@ -342,7 +347,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     }
     if (scaled) {
         if (!stretch(dop, bytes, (const RECT *)&d->rDest, src->fpVidMem, (DWORD)src->lPitch, (const RECT *)&d->rSrc,
-                     d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL)) {
+                     d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL, 0)) {
             engine_wait();                  /* DDRAW does it with the CPU */
             return NOTHANDLED;
         }

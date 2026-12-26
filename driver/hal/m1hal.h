@@ -59,12 +59,14 @@ static inline void put(DWORD r, DWORD v)
 void engine_take(void);          /* before drawing: it may have been ATIM1.DRV's */
 BOOL still_shown(DWORD lin);
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
-BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key);
+BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key,
+             DWORD code);
 
 /* atim1d3d.c */
 extern int in_3d;               /* the engine's registers are set for triangles */
 void leave_3d(void);
 void agp_start(void);
+void palettes_lost(void);
 void texels_change(DWORD lin);  /* somebody else writes to the texture there; 0: to any */
 const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s);
 BOOL d3d_can_create(LPDDSURFACEDESC s);
