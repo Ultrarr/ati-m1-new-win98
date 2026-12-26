@@ -443,26 +443,6 @@ static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
 
 int in_3d, texels_changed;
 
-static int room;                /* free entries of the chip's FIFO, at least */
-
-/* The setup engine's chips have a long FIFO and say here how much of it is
- * free; FIFO_STAT only shows its last 16 entries. */
-static void wait_room(int n)
-{
-    for (long i = 0; (room = (int)(rd(R_GUI_STAT) >> 16 & 0x3FF)) < n; i++)
-        if (i > 5000000) {
-            engine_reset();
-            room = 16;
-            return;
-        }
-}
-static inline void need(int n)
-{
-    if (room < n)
-        wait_room(n);
-    room -= n;
-}
-
 /* the registers that triangles need, with what they hold */
 enum { DST, ZBUF, SC_X, SC_Y, WIDTHS, SRC, MIX, SCALE3D, ZCNTL, ALPHA, FOG, TEXCNTL, TEXSIZE, TEX2, KEYCLR, KEYMASK, KEY,
        SETUP, DIRS, TEXOFS, NREGS = TEXOFS + LEVELS };
@@ -479,7 +459,7 @@ static inline void set(int n, DWORD v)
     if (held[n] == v && known >> n & 1)
         return;
     need(1);
-    wr(n < TEXOFS ? reg_of[n] : (DWORD)R_TEX_OFF(n - TEXOFS), v);
+    put(n < TEXOFS ? reg_of[n] : (DWORD)R_TEX_OFF(n - TEXOFS), v);
     held[n] = v;
     known |= 1u << n;
 }
@@ -487,14 +467,14 @@ static inline void set(int n, DWORD v)
 /* back to what the blits in atim1dd.c expect */
 void leave_3d(void)
 {
-    fifo_wait(7);
-    wr(R_SCALE_3D_CNTL, 0);
-    wr(R_Z_CNTL, 0);
-    wr(R_ALPHA_TST_CNTL, 0);
-    wr(R_TEX_CNTL, 0);
-    wr(R_CLR_CMP_MASK, 0xFFFFFFFF);
-    wr(R_SC_LEFT_RIGHT, 4095u << 16);
-    wr(R_SC_TOP_BOTTOM, 16383u << 16);
+    need(7);
+    put(R_SCALE_3D_CNTL, 0);
+    put(R_Z_CNTL, 0);
+    put(R_ALPHA_TST_CNTL, 0);
+    put(R_TEX_CNTL, 0);
+    put(R_CLR_CMP_MASK, 0xFFFFFFFF);
+    put(R_SC_LEFT_RIGHT, 4095u << 16);
+    put(R_SC_TOP_BOTTOM, 16383u << 16);
     in_3d = 0;
     owner = NULL;
 }
@@ -511,6 +491,7 @@ static struct {
     DWORD how;
     DWORD xor, and, or;         /* the vertex colour's bits */
     int ocolor, ospecular, ouv, ouv2;   /* offsets in the vertex; 0: it has none */
+    int from;                   /* the first of a vertex's registers that is sent */
     BOOL nothing;               /* no pixel can be drawn */
     BOOL flat, affine;
     BOOL twice, add, fogged, specular;  /* for V_MIXED */
@@ -735,7 +716,6 @@ static BOOL prepare(CONTEXT3D *c)
     if (!in_3d) {
         in_3d = 1;
         known = 0;
-        wait_room(16);
     }
     owner = c;
     g = c->rt->lpGbl;
@@ -832,9 +812,10 @@ static BOOL prepare(CONTEXT3D *c)
         vs.how |= V_SPECULAR;
         set(FOG, vs.fog);
     }
+    vs.from = vs.how & V_TEXTURE ? 0 : vs.how & V_SPECULAR ? 3 : vs.how & V_Z ? 4 : 5;
     if (texels_changed) {
         need(1);
-        wr(R_TEX_CNTL, cntl | TC_FLUSH);
+        put(R_TEX_CNTL, cntl | TC_FLUSH);
         known &= ~(1u << TEXCNTL);
         texels_changed = 0;
     }
@@ -908,6 +889,12 @@ static inline void send_vertex(int n, const BYTE *v)
     volatile DWORD *r = regs + R_VERTEX(n) / 4;
     DWORD how = vs.how, color, special = 0;
 
+    if (bm) {                       /* one packet with the registers from vs.from on */
+        *out = (DWORD)(6 - vs.from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + vs.from);
+        r = out + 1 - vs.from;
+        out += 8 - vs.from;
+    }
+
     if (how & V_TEXTURE) {
         r[0] = *(const DWORD *)(v + vs.ouv);
         r[1] = *(const DWORD *)(v + vs.ouv + 4);
@@ -915,6 +902,11 @@ static inline void send_vertex(int n, const BYTE *v)
         if (how & V_TEXTURE2) {
             static const WORD second[3] = { R_VERTEX2_1, R_VERTEX2_2, R_VERTEX2_3 };
             volatile DWORD *q = regs + second[n] / 4;
+            if (bm) {
+                *out = 2u << 16 | INDEX(second[n]);
+                q = out + 1;
+                out += 4;
+            }
             q[0] = *(const DWORD *)(v + vs.ouv2);
             q[1] = *(const DWORD *)(v + vs.ouv2 + 4);
             q[2] = vs.affine ? 0x3F800000 : bits(p->rhw);
@@ -928,13 +920,14 @@ static inline void send_vertex(int n, const BYTE *v)
         if (how & V_SPECULAR)
             special = *(const DWORD *)(v + vs.ospecular);
     }
-    if (how & V_SPECULAR)
+    if (how & V_SPECULAR || vs.from < 3)
         r[3] = special;
     if (how & V_Z) {
         /* 1 + z has z in its 23 low bits; the register wants 32 */
         DWORD z = bits(p->z * (65535.0f / 65536.0f) + 1.0f);
         r[4] = z >> 23 == 127 ? z << 9 : (LONG)bits(p->z) < 0 ? 0 : 0xFFFF0000;
-    }
+    } else if (vs.from < 4)
+        r[4] = 0;
     r[5] = color;
     r[6] = bits(sx[n]) << 16 | (bits(sy[n]) & 0xFFFF);
 }
@@ -971,7 +964,7 @@ static void triangle(const BYTE *a, const BYTE *b, const BYTE *c)
     /* its sign goes by the order in the slots */
     if (nb != (na == 2 ? 0 : na + 1))
         area = -area;
-    wr(R_ONE_OVER_AREA_UC, bits(1.0f / area));
+    put(R_ONE_OVER_AREA_UC, bits(1.0f / area));
 }
 
 /* Lines and points are thin rectangles. */
@@ -1019,6 +1012,168 @@ static void point(const BYTE *a)
 
 static DWORD fill_mode;
 
+/* The same for the common states with the bus master, compiled once for each
+ * set of registers that a vertex has: V_TEXTURE, V_SPECULAR and V_Z are
+ * constants in each copy. On a Pentium MMX the driver's own instructions are
+ * what limits small triangles.
+ *
+ * All that the FPU does comes first; the division for the area then runs
+ * beside the integer instructions that write the vertices. */
+#define ALWAYS static inline __attribute__((always_inline))
+typedef float __attribute__((may_alias)) FLOAT_BITS;
+typedef union { float f; LONG i; } WORDS;
+
+/* the z are named so that the compiler has them done before */
+ALWAYS void start_division(float *area, const WORDS *z0, const WORDS *z1, const WORDS *z2, DWORD how)
+{
+    if (how & V_Z)
+        __asm__ volatile("" : : "m"(z0->f), "m"(z1->f), "m"(z2->f) : "memory");
+    __asm__ volatile("fld1\n\tfdivp %%st, %%st(1)" : "=t"(*area) : "0"(*area) : "memory");
+}
+
+/* the FPU's part of a vertex */
+ALWAYS void place_vertex(const BYTE *v, WORDS *x, WORDS *y, WORDS *z, DWORD how)
+{
+    const TLV *p = (const TLV *)v;
+    x->f = p->x + SNAP;
+    y->f = p->y + SNAP;
+    if (how & V_Z)
+        z->f = p->z * (65535.0f / 65536.0f) + 1.0f;
+}
+
+ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, WORDS x, WORDS y, WORDS z, DWORD how)
+{
+    const int from = how & V_TEXTURE ? 0 : how & V_SPECULAR ? 3 : how & V_Z ? 4 : 5;
+    DWORD *r = o + 1 - from;
+
+    *o = (DWORD)(6 - from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + from);
+    if (how & V_TEXTURE) {
+        const DWORD *t = (const DWORD *)(v + vs.ouv);
+        r[0] = t[0];
+        r[1] = t[1];
+        r[2] = ((const DWORD *)v)[3];
+    }
+    if (how & V_SPECULAR)
+        r[3] = *(const DWORD *)(v + vs.ospecular);
+    else if (from < 3)
+        r[3] = 0;
+    if (how & V_Z)
+        r[4] = __builtin_expect(z.i >> 23 == 127, 1) ? (DWORD)z.i << 9 : z.i < 0x3F800000 ? 0 : 0xFFFF0000;
+    else if (from < 4)
+        r[4] = 0;
+    r[5] = ((*(const DWORD *)(v + vs.ocolor) ^ vs.xor) & vs.and) | vs.or;
+    r[6] = (DWORD)x.i << 16 | (y.i & 0xFFFF);
+    return o + 8 - from;
+}
+
+#define PER_TRIANGLE 13         /* registers, as need() counts: 26 dwords */
+
+/* a list: no vertex is in a slot already */
+ALWAYS void any_list(const BYTE *a, DWORD n, DWORD how)
+{
+    const DWORD size = stride, cull = vs.cull;
+    DWORD *o = out;
+
+    for (; n; n--, a += 3 * size) {
+        const BYTE *b = a + size, *c = b + size;
+        WORDS x[3], y[3], z[3], area;
+        float inverse;
+
+        place_vertex(a, &x[0], &y[0], &z[0], how);
+        place_vertex(b, &x[1], &y[1], &z[1], how);
+        place_vertex(c, &x[2], &y[2], &z[2], how);
+        area.f = (x[0].f - x[2].f) * (y[1].f - y[2].f) - (y[0].f - y[2].f) * (x[1].f - x[2].f);
+        if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
+            continue;
+        if (__builtin_expect(o + 2 * PER_TRIANGLE > out_end, 0)) {
+            out = o;
+            make_room(PER_TRIANGLE);
+            o = out;
+        }
+        inverse = area.f;
+        start_division(&inverse, &z[0], &z[1], &z[2], how);
+        o = write_vertex(o, 0, a, x[0], y[0], z[0], how);
+        o = write_vertex(o, 1, b, x[1], y[1], z[1], how);
+        o = write_vertex(o, 2, c, x[2], y[2], z[2], how);
+        o[0] = INDEX(R_ONE_OVER_AREA_UC);
+        *(FLOAT_BITS *)&o[1] = inverse;
+        o += 2;
+    }
+    out = o;
+    forget();
+}
+
+/* one of a strip, a fan or an indexed list */
+ALWAYS void any_one(const BYTE *a, const BYTE *b, const BYTE *c, DWORD how)
+{
+    const DWORD cull = vs.cull;
+    WORDS xa, ya, za, xb, yb, zb, xc, yc, zc, area;
+    float inverse;
+    int na, nb, nc;
+    DWORD *o;
+
+    place_vertex(a, &xa, &ya, &za, how);
+    place_vertex(b, &xb, &yb, &zb, how);
+    place_vertex(c, &xc, &yc, &zc, how);
+    area.f = (xa.f - xc.f) * (yb.f - yc.f) - (ya.f - yc.f) * (xb.f - xc.f);
+    if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
+        return;
+    need(PER_TRIANGLE);
+    o = out;
+    na = slot[0] == a ? 0 : slot[1] == a ? 1 : slot[2] == a ? 2 : -1;
+    nb = slot[0] == b ? 0 : slot[1] == b ? 1 : slot[2] == b ? 2 : -1;
+    nc = slot[0] == c ? 0 : slot[1] == c ? 1 : slot[2] == c ? 2 : -1;
+    inverse = area.f;
+    start_division(&inverse, &za, &zb, &zc, how);
+    if (na < 0) {
+        na = nb != 0 && nc != 0 ? 0 : nb != 1 && nc != 1 ? 1 : 2;
+        slot[na] = a;
+        o = write_vertex(o, na, a, xa, ya, za, how);
+    }
+    if (nb < 0) {
+        nb = na != 0 && nc != 0 ? 0 : na != 1 && nc != 1 ? 1 : 2;
+        slot[nb] = b;
+        o = write_vertex(o, nb, b, xb, yb, zb, how);
+    }
+    if (nc < 0) {
+        nc = 3 - na - nb;
+        slot[nc] = c;
+        o = write_vertex(o, nc, c, xc, yc, zc, how);
+    }
+    o[0] = INDEX(R_ONE_OVER_AREA_UC);
+    *(FLOAT_BITS *)&o[1] = inverse;
+    if (nb != (na == 2 ? 0 : na + 1))
+        o[1] ^= 0x80000000;
+    out = o + 2;
+}
+
+#define COPY(how) \
+    static void list_##how(const BYTE *a, DWORD n) { any_list(a, n, how); } \
+    static void one_##how(const BYTE *a, const BYTE *b, const BYTE *c) { any_one(a, b, c, how); }
+COPY(0) COPY(1) COPY(4) COPY(5) COPY(8) COPY(9) COPY(12) COPY(13)
+static const struct {
+    void (*list)(const BYTE *a, DWORD n);
+    void (*one)(const BYTE *a, const BYTE *b, const BYTE *c);
+} copies[16] = {
+    [0] = { list_0, one_0 }, [1] = { list_1, one_1 }, [4] = { list_4, one_4 }, [5] = { list_5, one_5 },
+    [8] = { list_8, one_8 }, [9] = { list_9, one_9 }, [12] = { list_12, one_12 }, [13] = { list_13, one_13 },
+};
+
+/* what the states ask for; prepare() chose the registers */
+static void (*draw_one)(const BYTE *a, const BYTE *b, const BYTE *c) = triangle;
+static void (*draw_list)(const BYTE *a, DWORD n);       /* NULL: one by one */
+
+static void choose(void)
+{
+    BOOL solid = fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT;
+    draw_one = triangle;
+    draw_list = NULL;
+    if (bm && solid && vs.how < 16 && copies[vs.how].list && vs.ocolor && !vs.flat && !vs.affine) {
+        draw_one = copies[vs.how].one;
+        draw_list = copies[vs.how].list;
+    }
+}
+
 static inline void face(const BYTE *a, const BYTE *b, const BYTE *c)
 {
     if (__builtin_expect(fill_mode == D3DFILL_WIREFRAME || fill_mode == D3DFILL_POINT, 0)) {
@@ -1034,7 +1189,7 @@ static inline void face(const BYTE *a, const BYTE *b, const BYTE *c)
             line(a, b); line(b, c); line(c, a);
         }
     } else
-        triangle(a, b, c);
+        draw_one(a, b, c);
 }
 
 /* ----------------------------------------------------------- commands */
@@ -1176,11 +1331,12 @@ static PARSE_UNKNOWN parse_unknown;
         forget(); \
         if (!prepare(c)) { d->ddrval = DDERR_SURFACELOST; return HANDLED; } \
         fill_mode = c->rs[D3DRENDERSTATE_FILLMODE]; \
+        choose(); \
         stale = FALSE; \
     }
 #define V(i) (v + (DWORD)(i) * size)
 
-static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 {
     CONTEXT3D *c = find_context(d->dwhContext);
     const BYTE *p = (const BYTE *)d->lpDDCommands->lpGbl->fpVidMem + d->dwCommandOffset, *start = p;
@@ -1207,8 +1363,8 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         engine_init();
     fvf = d->dwVertexType;
     stride = size < sizeof corner[0] ? size : sizeof corner[0];
-    m1->busy = 1;
-    room = 0;
+    if (!bm)
+        m1->busy = 1;
     stale = TRUE;
 
     while (p < end) {
@@ -1286,7 +1442,8 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_TEXBLT:
             for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2TEXBLT))
                 load_texture(c, (const D3DHAL_DP2TEXBLT *)q);
-            m1->busy = 1;
+            if (!bm)
+                m1->busy = 1;
             stale = TRUE;
             break;
 
@@ -1342,7 +1499,9 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_TRIANGLELIST:
             READY()
             w = V(*(const WORD *)q);
-            if (!vs.nothing)
+            if (!vs.nothing && draw_list)
+                draw_list(w, n);
+            else if (!vs.nothing)
                 for (i = 0; i < n; i++, w += 3 * size)
                     face(w, w + size, w + 2 * size);
             q += 2;
@@ -1424,6 +1583,13 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         p = q;
     }
     return HANDLED;
+}
+
+static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+{
+    DWORD r = draw(d);
+    submit();
+    return r;
 }
 
 static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATEDATA d)

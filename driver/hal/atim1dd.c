@@ -40,72 +40,28 @@ static int flip_pending;        /* its vertical blank has not come yet */
 
 /* ------------------------------------------------------------- engine */
 
-/* free entries of the 16-entry command FIFO: a bit is set for each used one */
-static int fifo_free(void)
-{
-    DWORD used = rd(R_FIFO_STAT) & 0xFFFF;
-    int n = 16;
-    for (; used; used >>= 1)
-        n--;
-    return n;
-}
-
-BOOL engine_busy(void)
-{
-    if (!m1->busy)
-        return FALSE;
-    if ((rd(R_FIFO_STAT) & 0xFFFF) || (rd(R_GUI_STAT) & 1))
-        return TRUE;
-    m1->busy = 0;
-    return FALSE;
-}
-
-/* A lockup, not a long blit, takes this long: start the engine again. */
-void engine_reset(void)
-{
-    DWORD g = rd(R_GEN_TEST_CNTL);
-    wr(R_GEN_TEST_CNTL, g & ~GUI_ENGINE_ENABLE);
-    wr(R_GEN_TEST_CNTL, g | GUI_ENGINE_ENABLE);
-    m1->reinit = 1;
-    m1->busy = 0;
-}
-
-void engine_wait(void)
-{
-    for (long n = 0; engine_busy(); n++)
-        if (n > 5000000)
-            engine_reset();
-}
-
-void fifo_wait(int n)
-{
-    for (long i = 0; fifo_free() < n; i++)
-        if (i > 5000000) {
-            engine_reset();
-            return;
-        }
-}
-
 /* The registers that no blit here changes. After a mode set, which the
  * video BIOS does, they can hold anything. */
 void engine_init(void)
 {
     m1->reinit = 0;
     wr(R_GEN_TEST_CNTL, rd(R_GEN_TEST_CNTL) | GUI_ENGINE_ENABLE);
+    bm_start();
     in_3d = 0;
-    fifo_wait(14);
-    wr(R_CONTEXT_MASK, 0xFFFFFFFF);
-    wr(R_DP_WRITE_MASK, 0xFFFFFFFF);
-    wr(R_SCALE_3D_CNTL, 0);
-    wr(R_Z_CNTL, 0);
-    wr(R_ALPHA_TST_CNTL, 0);
-    wr(R_TEX_CNTL, 0);
-    wr(R_SETUP_CNTL, 0);
-    wr(R_PAT_CNTL, 0);
-    wr(R_SRC_CNTL, 0);
-    wr(R_SC_LEFT_RIGHT, 4095u << 16);        /* both are signed: the largest */
-    wr(R_SC_TOP_BOTTOM, 16383u << 16);
-    wr(R_CLR_CMP_MASK, 0xFFFFFFFF);
+    need(14);
+    put(R_CONTEXT_MASK, 0xFFFFFFFF);
+    put(R_DP_WRITE_MASK, 0xFFFFFFFF);
+    put(R_SCALE_3D_CNTL, 0);
+    put(R_Z_CNTL, 0);
+    put(R_ALPHA_TST_CNTL, 0);
+    put(R_TEX_CNTL, 0);
+    put(R_SETUP_CNTL, 0);
+    put(R_PAT_CNTL, 0);
+    if (!bm)
+        put(R_SRC_CNTL, 0);
+    put(R_SC_LEFT_RIGHT, 4095u << 16);        /* both are signed: the largest */
+    put(R_SC_TOP_BOTTOM, 16383u << 16);
+    put(R_CLR_CMP_MASK, 0xFFFFFFFF);
 }
 
 /* offset and pitch register of a surface in video memory; 0: the engine
@@ -129,17 +85,18 @@ void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0)
         return;
-    fifo_wait(9);
-    m1->busy = 1;
-    wr(R_DP_PIX_WIDTH, pix_width(bytes));
-    wr(R_DP_MIX, 7 << 16 | 3);
-    wr(R_DST_OFF_PITCH, place);
-    wr(R_DP_SRC, 1 << 8);
-    wr(R_DP_FRGD_CLR, color);
-    wr(R_CLR_CMP_CNTL, 0);
-    wr(R_DST_CNTL, 0x23);
-    wr(R_DST_Y_X, (DWORD)x << 16 | (DWORD)y);
-    wr(R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | (DWORD)h);
+    need(9);
+    if (!bm)
+        m1->busy = 1;
+    put(R_DP_PIX_WIDTH, pix_width(bytes));
+    put(R_DP_MIX, 7 << 16 | 3);
+    put(R_DST_OFF_PITCH, place);
+    put(R_DP_SRC, 1 << 8);
+    put(R_DP_FRGD_CLR, color);
+    put(R_CLR_CMP_CNTL, 0);
+    put(R_DST_CNTL, 0x23);
+    put(R_DST_Y_X, (DWORD)x << 16 | (DWORD)y);
+    put(R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | (DWORD)h);
 }
 
 /* -------------------------------------------------------------- flips */
@@ -262,7 +219,7 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 {
     BOOL wait;
     if (d->dwFlags == DDGBS_CANBLT)
-        wait = still_shown(d->lpDDSurface->lpGbl->fpVidMem) || fifo_free() < 14;
+        wait = still_shown(d->lpDDSurface->lpGbl->fpVidMem) || !has_room();
     else
         wait = engine_busy();
     d->ddRVal = wait ? DDERR_WASSTILLDRAWING : DD_OK;
@@ -314,39 +271,39 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
         texels_changed = 1;
 
-    if (fifo_free() < 14) {
-        if (!(d->dwFlags & DDBLT_WAIT)) {
-            d->ddRVal = DDERR_WASSTILLDRAWING;
-            return HANDLED;
-        }
-        fifo_wait(14);
+    if (!(d->dwFlags & DDBLT_WAIT) && !has_room()) {
+        d->ddRVal = DDERR_WASSTILLDRAWING;
+        return HANDLED;
     }
-    m1->busy = 1;
-    wr(R_DP_PIX_WIDTH, pix_width(bytes));
-    wr(R_DP_MIX, 7 << 16 | 3);          /* foreground: the source; background: keep */
-    wr(R_DST_OFF_PITCH, dop);
+    need(14);
+    if (!bm)
+        m1->busy = 1;
+    put(R_DP_PIX_WIDTH, pix_width(bytes));
+    put(R_DP_MIX, 7 << 16 | 3);          /* foreground: the source; background: keep */
+    put(R_DST_OFF_PITCH, dop);
     if (d->dwFlags & fills) {
-        wr(R_DP_SRC, 1 << 8);           /* the foreground colour */
-        wr(R_DP_FRGD_CLR, d->bltFX.dwFillColor);     /* dwFillDepth is the same field */
-        wr(R_CLR_CMP_CNTL, 0);
+        put(R_DP_SRC, 1 << 8);           /* the foreground colour */
+        put(R_DP_FRGD_CLR, d->bltFX.dwFillColor);     /* dwFillDepth is the same field */
+        put(R_CLR_CMP_CNTL, 0);
     } else {
-        wr(R_DP_SRC, 3 << 8);           /* the source rectangle */
-        wr(R_SRC_OFF_PITCH, sop);
+        put(R_DP_SRC, 3 << 8);           /* the source rectangle */
+        put(R_SRC_OFF_PITCH, sop);
         if (d->dwFlags & DDBLT_KEYSRCOVERRIDE) {
-            wr(R_CLR_CMP_CLR, d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue);
-            wr(R_CLR_CMP_CNTL, 1u << 24 | 5);   /* source pixels equal to it are not drawn */
+            put(R_CLR_CMP_CLR, d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue);
+            put(R_CLR_CMP_CNTL, 1u << 24 | 5);   /* source pixels equal to it are not drawn */
         } else
-            wr(R_CLR_CMP_CNTL, 0);
+            put(R_CLR_CMP_CNTL, 0);
         if (!dir) {
             dx += w - 1; sx += w - 1;
             dy += h - 1; sy += h - 1;
         }
-        wr(R_SRC_Y_X, (DWORD)sx << 16 | (DWORD)sy);
-        wr(R_SRC_HEIGHT1_WIDTH1, (DWORD)w << 16 | (DWORD)h);
+        put(R_SRC_Y_X, (DWORD)sx << 16 | (DWORD)sy);
+        put(R_SRC_HEIGHT1_WIDTH1, (DWORD)w << 16 | (DWORD)h);
     }
-    wr(R_DST_CNTL, 0x20 | dir);
-    wr(R_DST_Y_X, (DWORD)dx << 16 | (DWORD)dy);
-    wr(R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | (DWORD)h);  /* starts it */
+    put(R_DST_CNTL, 0x20 | dir);
+    put(R_DST_Y_X, (DWORD)dx << 16 | (DWORD)dy);
+    put(R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | (DWORD)h);  /* starts it */
+    submit();
     return HANDLED;
 }
 

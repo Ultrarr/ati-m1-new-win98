@@ -273,6 +273,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         if( ++i >= (WORD)m1->nmodes )
             return( 0 );
 
+    WaitEngine();
     /* Inform the VDD that the mode is about to change. */
     CallVDD( VDD_PRE_MODE_CHANGE );
     if( VBESetMode( m->vbe | 0x4000 ) != 0x004F )

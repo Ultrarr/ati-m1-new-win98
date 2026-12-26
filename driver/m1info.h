@@ -4,10 +4,11 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   2
+#define M1_VERSION   3
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
+#define M1_BM_PAGES  64         /* for the bus master: 16 KB of table, the rest packets */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -38,6 +39,8 @@ typedef struct {
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
     volatile DWORD busy;        /* the 32-bit half gave the engine work */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
+    DWORD bm_lin, bm_phys, bm_pages;    /* memory the chip fetches from; 0 pages: none */
+    volatile DWORD bm_tail;     /* where the chip shall stop, physical; 0: not used */
     DWORD nmodes;
     M1MODE modes[M1_MODES];
     M1CB32 cb;
@@ -46,6 +49,7 @@ typedef struct {
 
 /* Registers, offsets from regs_lin. Names and values as in the MIT-licensed
  * drivers of DRM and X.org. */
+#define R_BM_GUI_TABLE       0x1B8
 #define R_VERTEX(n)          (0x240 + (n) * 0x20)    /* S T W SPEC Z ARGB X_Y */
 #define R_VERTEX2_1          0x328      /* S T W of the second texture */
 #define R_VERTEX2_2          0x334
@@ -58,6 +62,8 @@ typedef struct {
 #define   CRTC_VBLANK_INT    0x00000004ul   /* a blank has begun; 1 clears */
 #define   CRTC_INT_ENABLES   0x2555528Aul   /* the enable bits we keep */
 #define R_BUS_CNTL           0x4A0
+#define   BUS_MASTER_DIS     0x00000040ul
+#define   BUS_EXT_REG_EN     0x08000000ul
 #define R_MEM_CNTL           0x4B0
 #define R_GEN_TEST_CNTL      0x4D0
 #define   GUI_ENGINE_ENABLE  0x00000100ul
@@ -73,8 +79,11 @@ typedef struct {
 #define R_SRC_Y_X            0x58C
 #define R_SRC_HEIGHT1_WIDTH1 0x598
 #define R_SRC_CNTL           0x5B4
+#define   SRC_BM_TO_REGS     0x00000F00ul   /* bus master on, in step with the engine, memory to registers */
 #define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
 #define R_SCALE_3D_CNTL      0x5FC
+#define R_BM_GUI_TABLE_CMD   0x64C
+#define R_PAT_REG0           0x680
 #define R_PAT_CNTL           0x688
 #define R_SC_LEFT_RIGHT      0x6A8
 #define R_SC_TOP_BOTTOM      0x6B4

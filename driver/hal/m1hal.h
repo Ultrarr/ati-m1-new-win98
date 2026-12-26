@@ -18,12 +18,45 @@ extern volatile DWORD *regs;
 static inline DWORD rd(DWORD r) { return regs[r / 4]; }
 static inline void wr(DWORD r, DWORD v) { regs[r / 4] = v; }
 
-/* atim1dd.c */
-void engine_init(void);
+/* atim1bm.c: what the engine is to do goes through need() and put() */
+extern int bm;                  /* by bus master, not straight to the registers */
+extern int room;                /* direct: free entries of the chip's FIFO, at least */
+extern DWORD *out, *out_end;    /* bus master: the page being filled */
+void make_room(int n);
+void submit(void);              /* at the end of each call: the chip may have it */
+BOOL has_room(void);
 BOOL engine_busy(void);
 void engine_wait(void);
 void engine_reset(void);
-void fifo_wait(int n);
+void bm_start(void);
+
+/* the chip's number for a register, as packets have it */
+#define INDEX(r) ((r) < 0x400 ? (DWORD)(r) / 4 | 0x100 : ((DWORD)(r) - 0x400) / 4)
+
+/* before at most n registers */
+static inline void need(int n)
+{
+    if (bm) {
+        if (__builtin_expect(out + 2 * n > out_end, 0))
+            make_room(n);
+    } else {
+        if (room < n)
+            make_room(n);
+        room -= n;
+    }
+}
+static inline void put(DWORD r, DWORD v)
+{
+    if (bm) {
+        out[0] = INDEX(r);
+        out[1] = v;
+        out += 2;
+    } else
+        wr(r, v);
+}
+
+/* atim1dd.c */
+void engine_init(void);
 BOOL still_shown(DWORD lin);
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
 void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h);

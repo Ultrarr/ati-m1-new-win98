@@ -328,6 +328,33 @@ static void s_fan_strip(void) { fan_and_strip(); }
 static void s_fan_strip_flat(void) { rs(D3DRENDERSTATE_SHADEMODE, D3DSHADE_FLAT); fan_and_strip(); }
 static void s_cull_ccw(void) { rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW); fan_and_strip(); }
 static void s_cull_cw(void) { rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CW); fan_and_strip(); }
+static void s_indexed(void)             /* a mesh, its triangles in changing order, then a strip */
+{
+    enum { NX = 8, NY = 5 };
+    struct vtx v[NX * NY];
+    WORD list[(NX - 1) * (NY - 2) * 6], strip[NX * 2];
+    int n = 0;
+    for (int y = 0; y < NY; y++)
+        for (int x = 0; x < NX; x++)
+            v[y * NX + x] = at(12 + x * 32.0f + y * 3 + on->shift, 8 + y * 26.0f + (x & 1) * 5 + on->shift, .1f + x * .1f, 1,
+                               0xFF000000 | (DWORD)(x * 36) << 16 | (DWORD)(y * 60) << 8 | (DWORD)((x + y) * 20), NONE,
+                               x / 4.0f, y / 4.0f);
+    for (int y = 0; y < NY - 2; y++)
+        for (int x = 0; x < NX - 1; x++) {
+            int a = y * NX + x, q[6] = { a, a + 1, a + NX, a + NX, a + 1, a + NX + 1 }, turn = (x + y) % 3;
+            for (int i = 0; i < 6; i++)
+                list[n++] = (WORD)q[i / 3 * 3 + (i + turn) % 3];
+        }
+    for (int x = 0; x < NX; x++) {
+        strip[x * 2] = (WORD)((NY - 2) * NX + x);
+        strip[x * 2 + 1] = (WORD)((NY - 1) * NX + x);
+    }
+    rs(D3DRENDERSTATE_ZENABLE, TRUE);
+    rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW);
+    tex(0, T565);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, (DWORD)n, 0);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLESTRIP, FVF, v, NX * NY, strip, NX * 2, 0);
+}
 static void s_wire(void) { rs(D3DRENDERSTATE_FILLMODE, D3DFILL_WIREFRAME); fan_and_strip(); }
 static void s_lines(void)
 {
@@ -379,6 +406,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_blend_destcolor, 18), S(s_two_modulate, 34), S(s_two_modulate_replace, 34), S(s_two_own_uv, 34), S(s_two_add, 24),
     S(s_two_add_replace, 24), S(s_two_blend, 24), S(s_keyed, 16), S(s_clamp, 16), S(s_perspective, 16), S(s_mips, 16),
     S(s_z, 10), S(s_flat, 10), S(s_fan_strip, 14), S(s_fan_strip_flat, 10), S(s_cull_ccw, 14), S(s_cull_cw, 14),
+    S(s_indexed, 14),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
 };
 
