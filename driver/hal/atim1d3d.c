@@ -635,6 +635,7 @@ static struct {
     BOOL white;                 /* the vertex has no colour: ocolor is any dword */
     BOOL twice, add, fogged, specular;  /* for V_MIXED */
     DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
+    DWORD cull_mask, cull_sign; /* the same for the sign of the area */
     DWORD fog;
 } vs;
 
@@ -1151,6 +1152,8 @@ static BOOL prepare(CONTEXT3D *c)
     vs.twice = vs.add = vs.fogged = vs.white = 0;
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
+    vs.cull_mask = vs.cull ? 0x80000000 : 0;
+    vs.cull_sign = vs.cull == 1 ? 0x80000000 : 0;
     vs.affine = !rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE];
     vs.fog = rs[D3DRENDERSTATE_FOGCOLOR];
     vs.ocolor = fvf & D3DFVF_DIFFUSE ? 16 : 0;
@@ -1458,14 +1461,20 @@ typedef struct {
     WORDS x, y, z;
 } CORNER;
 
-/* the FPU's part of it */
+/* the FPU's part of it; z on its own when many triangles are culled */
+#define V_LATE_Z 64
+ALWAYS void place_z(CORNER *k, const BYTE *v)
+{
+    k->z.f = ((const TLV *)v)->z * (65535.0f / 65536.0f) + 1.0f;    /* 1 + z has z in its 23 low bits */
+}
+
 ALWAYS void place_vertex(CORNER *k, const BYTE *v, DWORD how)
 {
     const TLV *p = (const TLV *)v;
     k->x.f = p->x + SNAP;
     k->y.f = p->y + SNAP;
-    if (how & V_Z)              /* 1 + z has z in its 23 low bits */
-        k->z.f = p->z * (65535.0f / 65536.0f) + 1.0f;
+    if (how & V_Z && !(how & V_LATE_Z))
+        place_z(k, v);
 }
 
 ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, const CORNER *k, DWORD how)
@@ -1524,14 +1533,13 @@ ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, const CORNER *k, DWOR
  * n yet; flip: the sign bit, when their order is not that of the program's
  * vertices; first: the slot of the program's first vertex. Slots by
  * constants, so that everything stays in registers or on the stack. */
-ALWAYS DWORD *corners(DWORD *o, const CORNER *k, const BYTE *v0, const BYTE *v1, const BYTE *v2, DWORD *fresh, DWORD flip, int first, DWORD how)
+ALWAYS DWORD *corners(DWORD *o, CORNER *k, const BYTE *v0, const BYTE *v1, const BYTE *v2, DWORD *fresh, DWORD flip, int first, DWORD how)
 {
-    const DWORD cull = vs.cull;
     float inverse;
     WORDS area;
 
     area.f = (k[0].x.f - k[2].x.f) * (k[1].y.f - k[2].y.f) - (k[0].y.f - k[2].y.f) * (k[1].x.f - k[2].x.f);
-    if (!(area.i & 0x7FFFFFFF) || (cull && ((LONG)(area.i ^ flip) >= 0) == (cull == 1)))
+    if (!(area.i & 0x7FFFFFFF) || ((area.i ^ flip ^ vs.cull_sign) & vs.cull_mask))
         return o;
     if (__builtin_expect(o + 2 * PER_TRIANGLE > out_end, 0)) {
         out = o;
@@ -1539,6 +1547,14 @@ ALWAYS DWORD *corners(DWORD *o, const CORNER *k, const BYTE *v0, const BYTE *v1,
         o = out;
     }
     inverse = area.f;
+    if (how & V_LATE_Z) {
+        if (*fresh & 1)
+            place_z(&k[0], v0);
+        if (*fresh & 2)
+            place_z(&k[1], v1);
+        if (*fresh & 4)
+            place_z(&k[2], v2);
+    }
     if (how & V_Z)              /* named so that the compiler has them done before */
         __asm__ volatile("" : : "m"(k[0].z.f), "m"(k[1].z.f), "m"(k[2].z.f) : "memory");
     __asm__ volatile("fld1\n\tfdivp %%st, %%st(1)" : "=t"(inverse) : "0"(inverse) : "memory");
@@ -1633,60 +1649,109 @@ ALWAYS void any_fan(const BYTE *v, DWORD n, DWORD how)
     out = o;
 }
 
-/* step: words from one triangle to the next */
-ALWAYS void any_indexed(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
+/* A mesh: each triangle has most of its vertices from the one before. in_slot
+ * tells for each index which slot has that vertex, plus 1; 0: none. The three
+ * answers together choose what has to be done. */
+static BYTE in_slot[65536];
+typedef struct {
+    BYTE todo;                          /* vertices that no slot has; 4: a vertex twice */
+    BYTE fresh;                         /* their slots, as bits */
+    BYTE first;                         /* the slot of the program's first vertex */
+    BYTE corner[2], slot[2];            /* with one or two to do */
+    DWORD flip;
+} PLAN;
+static PLAN plans[64];
+
+static void make_plans(void)
+{
+    for (int code = 0; code < 64; code++) {
+        PLAN *p = &plans[code];
+        int at[3] = { (code & 3) - 1, (code >> 2 & 3) - 1, (code >> 4) - 1 };
+        memset(p, 0, sizeof *p);
+        for (int i = 0; i < 3; i++) {
+            int n = 0;
+            if (at[i] >= 0)
+                continue;
+            while (n == at[0] || n == at[1] || n == at[2])
+                n++;
+            at[i] = n;
+            p->fresh |= 1u << n;
+            if (p->todo < 2) {
+                p->corner[p->todo] = (BYTE)i;
+                p->slot[p->todo] = (BYTE)n;
+            }
+            p->todo++;
+        }
+        if (at[0] == at[1] || at[1] == at[2] || at[0] == at[2])
+            p->todo = 4;
+        p->first = (BYTE)at[0];
+        p->flip = (at[1] - at[0] + 3) % 3 == 1 ? 0 : SIGN;
+    }
+}
+
+ALWAYS void mesh(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
 {
     const DWORD size = stride;
     DWORD *o = out, fresh = 0;
-    int in0 = -1, in1 = -1, in2 = -1;   /* whose vertices the slots have */
-    static const DWORD flips[5] = { 0, SIGN, 0, 0, SIGN };      /* by nb - na, from -2 */
-    const BYTE *v0 = v, *v1 = v, *v2 = v;
+    DWORD in[3] = { x[0], x[0], x[0] };         /* whose vertices the slots have */
+    const BYTE *at[3] = { v, v, v };
     CORNER k[3];
 
     for (; n; n--, x += step) {
-        const int a = x[0], b = x[1], c = x[2];
-        int na = in0 == a ? 0 : in1 == a ? 1 : in2 == a ? 2 : -1;
-        int nb = in0 == b ? 0 : in1 == b ? 1 : in2 == b ? 2 : -1;
-        int nc = in0 == c ? 0 : in1 == c ? 1 : in2 == c ? 2 : -1;
+        const PLAN *p = &plans[in_slot[x[0]] + in_slot[x[1]] * 4 + in_slot[x[2]] * 16];
+        DWORD todo = p->todo;
 
-#define PLACE(slot, i) { \
-            in##slot = i; \
-            v##slot = v + (size == 32 ? (DWORD)(i) * 32 : (DWORD)(i) * size); \
-            place_vertex(&k[slot], v##slot, how); \
-            fresh |= 1u << slot; \
+#define VERTEX(s, i) \
+            at[s] = v + (size == 32 ? i * 32 : size == 40 ? i * 5 * 8 : i * size); \
+            place_vertex(&k[s], at[s], how);
+#define TAKE(n, index) { \
+            const DWORD s = n, i = index; \
+            in_slot[in[s]] = 0; \
+            in[s] = i; \
+            in_slot[i] = (BYTE)(s + 1); \
+            VERTEX(s, i) \
         }
-        if ((na & nb & nc) == -1) {
-            PLACE(0, a)
-            PLACE(1, b)
-            PLACE(2, c)
-            fresh = 7;
-            o = corners(o, k, v0, v1, v2, &fresh, 0, 0, how);
-            continue;
-        } else {
-#define TAKE(n, o1, o2, i) \
-            if (n < 0) { \
-                if (o1 != 0 && o2 != 0) { \
-                    n = 0; \
-                    PLACE(0, i) \
-                } else if (o1 != 1 && o2 != 1) { \
-                    n = 1; \
-                    PLACE(1, i) \
-                } else { \
-                    n = 2; \
-                    PLACE(2, i) \
-                } \
+        if (todo == 1) {
+            TAKE(p->slot[0], x[p->corner[0]])
+        } else if (todo == 3) {
+            if (n > 1 && x[step] == x[2] + 1) {         /* a list without shared vertices */
+                in_slot[in[0]] = in_slot[in[1]] = in_slot[in[2]] = 0;
+                do {
+                    const DWORD a = x[0], b = x[1], c = x[2];
+                    VERTEX(0, a)
+                    VERTEX(1, b)
+                    VERTEX(2, c)
+                    fresh = 7;
+                    o = corners(o, k, at[0], at[1], at[2], &fresh, 0, 0, how);
+                    x += step;
+                    n--;
+                } while (n > 1 && x[step] == x[2] + 1);
             }
-            TAKE(na, nb, nc, a)
-            TAKE(nb, na, nc, b)
-            TAKE(nc, na, nb, c)
+            TAKE(0, x[0])
+            TAKE(1, x[1])
+            TAKE(2, x[2])
+            p = &plans[0];
+        } else if (todo == 2) {
+            TAKE(p->slot[0], x[p->corner[0]])
+            TAKE(p->slot[1], x[p->corner[1]])
+        } else if (todo)
+            continue;
 #undef TAKE
-            if (na + nb + nc != 3 || na == nb)
-                continue;               /* a vertex twice */
-        }
-#undef PLACE
-        o = corners(o, k, v0, v1, v2, &fresh, flips[nb - na + 2], na, how);
+#undef VERTEX
+        fresh |= p->fresh;
+        o = corners(o, k, at[0], at[1], at[2], &fresh, p->flip, p->first, how);
     }
+    in_slot[in[0]] = in_slot[in[1]] = in_slot[in[2]] = 0;
     out = o;
+}
+
+/* step: words from one triangle to the next */
+ALWAYS void any_indexed(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
+{
+    if (how & V_Z && vs.cull)
+        mesh(v, x, n, step, how | V_LATE_Z);
+    else
+        mesh(v, x, n, step, how);
 }
 
 /* A point is a square of one pixel around it: two triangles that differ in
@@ -2411,6 +2476,7 @@ void d3d_init(M1CB32 *cb)
 {
     in_3d = 0;
     owner = NULL;
+    make_plans();
     agp.size = 0;
     texels_change(0);
     for (DWORD i = 0; i < NFORMATS; i++) {
