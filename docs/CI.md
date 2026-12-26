@@ -1,0 +1,44 @@
+# CI
+
+`.github/workflows/ci.yml` запускается на каждый PR и на каждое слияние в
+основную ветку.
+
+**`build`** собирает агент стенда, драйвер и тестовые программы. Затем
+`ci/checkdrv.py` проверяет файлы драйвера: форматы NE, LE и PE, версию
+Windows 4.0, общие секции и отсутствие импорта у `atim1dd.dll`, список файлов
+и карт в INF. Собранный драйвер лежит в артефакте `atim1`.
+
+**`emulator`** ставит драйвер из INF на win98rw в 86Box (Pentium MMX 200, Rage
+Pro PCI, 8 МБ) и запускает на трёх копиях диска одновременно:
+
+| Тест | Что проверяет |
+|---|---|
+| `ddtest16` | `DDTEST /B 16 /N 8000`: заливки, копии, цветовой ключ против программной модели, переключение страниц |
+| `ddtest8` | то же в 8 бит, 3000 операций |
+| `haltest` | `HALTEST /T` из win98rw |
+
+Журналы, а при зависании и снимок экрана лежат в артефакте `logs`.
+
+Пока в ветке нет `driver/`, проверяется только загрузка win98rw до рабочего
+стола.
+
+## Чего CI не показывает
+
+- Работу на настоящей Windows 98 и на ноутбуках с M1.
+- Скорость. Цифры `HALTEST` зависят от машины GitHub, CI их не сравнивает.
+
+## Версии
+
+Open Watcom, 86Box, ROM и образ win98rw закреплены в `ci/versions.env`. Чтобы
+проверять драйвер на более новой win98rw, замените там ссылку и SHA-256.
+Первый запуск после смены версий дольше: 86Box собирается заново.
+
+## Запуск у себя
+
+Ubuntu 24.04:
+
+    bash ci/86box-deps.sh build && bash ci/86box-deps.sh run
+    bash ci/86box.sh /tmp/box
+    i686-w64-mingw32-gcc -O2 -mwindows -o /tmp/RUNNER.EXE ci/runner.c
+    python3 ci/emutest.py --box /tmp/box --image win98rw.img --runner /tmp/RUNNER.EXE \
+        --out /tmp/logs --driver driver/build --ddtest bench/DDTEST.EXE

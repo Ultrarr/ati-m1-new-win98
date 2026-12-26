@@ -1,0 +1,34 @@
+Bytes that the guest writes to port E9h go to the file named by $DEBUGCON.
+--- a/src/86box.c
++++ b/src/86box.c
+@@ -1912,6 +1912,22 @@ pc_reset_hard_close(void)
+  * somewhat important here. Functions here should be named _reset
+  * really, as that is what they do.
+  */
++/* bytes written to port E9h go to the file named by $DEBUGCON. */
++static FILE *e9_fp;
++static void
++e9_outb(uint16_t port, uint8_t val, void *priv)
++{
++    (void) port; (void) priv;
++    if (!e9_fp) {
++        const char *fn = getenv("DEBUGCON");
++        if (!fn || !(e9_fp = fopen(fn, "ab")))
++            return;
++    }
++    fputc(val, e9_fp);
++    if (val == '\n')
++        fflush(e9_fp);
++}
++
+ void
+ pc_reset_hard_init(void)
+ {
+@@ -1937,6 +1953,7 @@ pc_reset_hard_init(void)
+ 
+     /* Turn on and (re)initialize timer processing. */
+     timer_init();
++    io_sethandler(0xe9, 1, NULL, NULL, NULL, e9_outb, NULL, NULL, NULL);
+ 
+     device_init();
+ 
