@@ -41,6 +41,7 @@ THE SOFTWARE.
 
 WORD wScreenX       = 0;
 WORD wScreenY       = 0;
+WORD wScreenPitch   = 0;
 WORD BitBltDevProc  = 0;
 WORD wPDeviceFlags  = 0;
 
@@ -85,6 +86,15 @@ extern WORD VBESetMode( WORD wMode );
     "int    10h"                    \
     parm [bx] value [ax] modify [cx dx si di es];
 
+/* ATI's own function A002h: set an accelerator mode. CH is the resolution, CL
+ * the depth with 80h for lines without a gap. AH is 0 when it worked. */
+extern WORD ATISetMode( WORD wMode );
+#pragma aux ATISetMode =            \
+    "mov    ax, 0A002h"             \
+    "xor    bx, bx"                 \
+    "int    10h"                    \
+    parm [cx] value [ax] modify [bx cx dx si di es];
+
 /* DPMI function 0300h: a real mode interrupt with these registers */
 typedef struct {
     DWORD edi, esi, ebp, zero, ebx, edx, ecx, eax;
@@ -99,6 +109,9 @@ extern WORD DPMIRealInt( WORD wInt, RMREGS FAR *lpRegs );
     "int    31h"                    \
     "sbb    ax, ax"                 \
     parm [bx] [es di] value [ax] modify [cx];
+
+extern void OutB( WORD wPort, BYTE bVal );
+#pragma aux OutB = "out dx, al" parm [dx] [al];
 
 /* 32-bit fill of a flat selector */
 extern void FillFar32( WORD wSel, DWORD dwBytes );
@@ -163,6 +176,7 @@ BOOL ConnectVxD( void )
         return( FALSE );
     m1->fb_sel   = MakeSelector( m1->fb_lin, 0x800000ul );
     m1->regs_sel = MakeSelector( m1->regs_lin & ~0xFFFul, 0x1000 );
+    m1->cur_sel  = MakeSelector( m1->fb_lin + m1->vram, 0x1000 );
     return( m1->fb_sel && m1->regs_sel );
 }
 
@@ -173,6 +187,41 @@ static BOOL VBE( RMREGS FAR *r, WORD ax, WORD cx, WORD seg )
     r->ecx = cx;
     r->es  = seg;                       /* ES:DI = seg:0 */
     return( !DPMIRealInt( 0x10, r ) && (WORD)r->eax == 0x004F );
+}
+
+/* ATI's desktop BIOS lists no 32 bpp modes, only 24 bpp ones, but has them
+ * under its own function. It then also sets the display FIFO for the depth.
+ * 1280x1024 is left out: the BIOS makes it interlaced. */
+static const struct { WORD w, h, code; } ati_modes[] = {
+    { 640, 480, 0x1286 }, { 800, 600, 0x6A86 }, { 1024, 768, 0x5586 }
+};
+
+static WORD AddATIModes( WORD n )
+{
+    WORD    i, k, end = n;
+    BOOL    has16, has32;
+
+    for( i = 0; i < sizeof( ati_modes ) / sizeof( ati_modes[0] ) && n < M1_MODES; i++ ) {
+        M1MODE FAR *m = &m1->modes[n];
+
+        has16 = has32 = FALSE;
+        for( k = 0; k < end; k++ )
+            if( m1->modes[k].w == ati_modes[i].w && m1->modes[k].h == ati_modes[i].h ) {
+                has16 |= m1->modes[k].bpp == 16;
+                has32 |= m1->modes[k].bpp == 32;
+            }
+        /* the monitor or panel can show it, and the BIOS does not list it */
+        if( !has16 || has32 || (DWORD)ati_modes[i].w * 4 * ati_modes[i].h > m1->vram )
+            continue;
+        m->vbe   = ati_modes[i].code;
+        m->ati   = 1;
+        m->w     = ati_modes[i].w;
+        m->h     = ati_modes[i].h;
+        m->bpp   = 32;
+        m->pitch = m->w * 4;
+        n++;
+    }
+    return( n );
 }
 
 /* The packed-pixel modes with a linear frame buffer at 8, 16 (565) and
@@ -238,6 +287,7 @@ BOOL ReadModes( void )
         }
     }
     GlobalDosFree( LOWORD( mem ) );
+    n = AddATIModes( n );
     m1->nmodes = n;
     return( n != 0 );
 }
@@ -262,6 +312,27 @@ WORD FixModeInfo( LPMODEDESC lpMode )
 
 #pragma code_seg( _TEXT )
 
+/* The BIOS of another card may know the function but not the mode: check what
+ * it has set. */
+static BOOL SetATIMode( M1MODE FAR *m )
+{
+    BYTE FAR    *regs = (BYTE FAR *)MAKELP( (WORD)m1->regs_sel, (WORD)m1->regs_lin & 0xFFF );
+    WORD        i, shift;
+
+    if( ATISetMode( m->vbe ) & 0xFF00 )
+        return( FALSE );
+    if( (*(volatile WORD FAR *)(regs + R_CRTC_GEN_CNTL) & CRTC_PIX_WIDTH) != CRTC_32BPP ||
+        *(volatile WORD FAR *)(regs + R_CRTC_OFF_PITCH + 2) >> 6 != m->w / 8 )
+        return( FALSE );
+    /* Above 8 bpp the colours still go through the DAC's table, and this
+     * function leaves the old palette there. */
+    shift = *(volatile WORD FAR *)(regs + R_DAC_CNTL) & DAC_8BIT_EN ? 0 : 2;
+    OutB( 0x3C8, 0 );
+    for( i = 0; i < 256 * 3; i++ )
+        OutB( 0x3C9, (BYTE)(i / 3 >> shift) );
+    return( TRUE );
+}
+
 /* Set a mode of the list. When coming back from full screen bFullSet is
  * zero: the globals still hold. */
 static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
@@ -276,9 +347,12 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
     WaitEngine();
     /* Inform the VDD that the mode is about to change. */
     CallVDD( VDD_PRE_MODE_CHANGE );
-    if( VBESetMode( m->vbe | 0x4000 ) != 0x004F )
+    if( m->ati ? !SetATIMode( m ) : VBESetMode( m->vbe | 0x4000 ) != 0x004F )
         return( 0 );
     m1->busy   = 0;
+    m1->owner  = OWNER_NONE;
+    m1->bm_tail = 0;
+    wScreenPitch = m->pitch / (m->bpp / 8);
     m1->reinit = 1;
     m1->width  = m->w;
     m1->height = m->h;
@@ -293,6 +367,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         if( wBpp == 16 )
             wPDeviceFlags |= FIVE6FIVE;
     }
+    ShowPointer();
     return( 1 );
 }
 

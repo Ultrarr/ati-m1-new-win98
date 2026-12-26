@@ -72,7 +72,7 @@ static void start_at(DWORD descriptor)
 static BOOL resume(void)
 {
     DWORD at = rd(R_BM_GUI_TABLE) & ~15u;
-    if (at == m1->bm_tail)
+    if (at == m1->bm_tail || !m1->bm_tail)      /* 0: a mode set has lost the table */
         return FALSE;
     start_at(at);
     return TRUE;

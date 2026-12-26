@@ -481,6 +481,11 @@ static HRESULT render(struct dev *v, int s, WORD (*out)[W])
     defaults();
     TRY(IDirect3DDevice7_Clear(dev, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x406080, 1, 0));
     TRY(IDirect3DDevice7_BeginScene(dev));
+    if (v == &hw) {                     /* GDI uses the same engine in between */
+        HDC dc = GetDC(NULL);
+        PatBlt(dc, s * 8, 0, 100, 20, WHITENESS);
+        ReleaseDC(NULL, dc);
+    }
     scenes[s].draw();
     TRY(IDirect3DDevice7_EndScene(dev));
     ZeroMemory(&d, sizeof d);

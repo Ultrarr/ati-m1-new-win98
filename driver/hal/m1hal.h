@@ -56,7 +56,7 @@ static inline void put(DWORD r, DWORD v)
 }
 
 /* atim1dd.c */
-void engine_init(void);
+void engine_take(void);          /* before drawing: it may have been ATIM1.DRV's */
 BOOL still_shown(DWORD lin);
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
 void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h);

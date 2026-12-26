@@ -443,6 +443,9 @@ UINT WINAPI __loadds Disable( LPVOID lpDevice )
     wEnabled = 0;
     lpEng->deFlags |= BUSY; /// @todo Does this need to be a locked op?
 
+    WaitEngine();
+    HidePointer();
+
     /* Re-enable I/O trapping before we start setting a standard VGA mode. */
     int_2Fh( START_IO_TRAP );
     

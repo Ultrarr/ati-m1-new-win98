@@ -48,6 +48,9 @@ typedef struct {
  * engine draws and copies in its own memory alone. */
 #define NOT_IN_AGP (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER | DDSCAPS_FLIP | \
                     DDSCAPS_OFFSCREENPLAIN | DDSCAPS_OVERLAY | DDSCAPS_3DDEVICE | DDSCAPS_ZBUFFER)
+/* each way, by any factor */
+#define FXCAPS_STRETCH (DDFXCAPS_BLTSHRINKX | DDFXCAPS_BLTSHRINKXN | DDFXCAPS_BLTSHRINKY | DDFXCAPS_BLTSHRINKYN | \
+                        DDFXCAPS_BLTSTRETCHX | DDFXCAPS_BLTSTRETCHXN | DDFXCAPS_BLTSTRETCHY | DDFXCAPS_BLTSTRETCHYN)
 /* missing in vmdisp9x's headers */
 #define CAPS2_NONLOCALVIDMEM     0x200ul
 #define CAPS2_NONLOCALVIDMEMCAPS 0x400ul    /* blits from there have caps of their own: none */
@@ -154,6 +157,10 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
+    if( bytes > 1 ) {                               /* the chip's scaler has no palette */
+        h->info.ddCaps.dwCaps  |= DDCAPS_BLTSTRETCH;
+        h->info.ddCaps.dwFXCaps = FXCAPS_STRETCH;
+    }
 
     if( cb->d3d_global ) {
         h->info.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_BLTDEPTHFILL;

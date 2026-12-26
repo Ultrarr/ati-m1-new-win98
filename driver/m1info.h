@@ -4,7 +4,7 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   4
+#define M1_VERSION   6
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
@@ -12,12 +12,17 @@
 #define M1_AGP_HEAP  0x1000000ul    /* address space for textures in AGP memory */
 #define M1_SHADOWS   0x40000ul  /* AGP: the end of the video memory, for copies of textures */
 
+/* M1INFO.owner */
+#define OWNER_NONE   0
+#define OWNER_HAL    1          /* ATIM1DD.DLL */
+#define OWNER_GDI    2          /* ATIM1.DRV */
+
 #pragma pack(push, 1)
 typedef struct {
-    WORD vbe;                   /* VBE mode number */
+    WORD vbe;                   /* VBE mode number, or CX for ATI's function A002h */
     WORD w, h, bpp;
     WORD pitch;                 /* bytes */
-    WORD pad;
+    WORD ati;                   /* set by A002h */
 } M1MODE;
 
 /* 32-bit callbacks, linear addresses; ATIM1DD.DLL's DriverInit writes them */
@@ -38,8 +43,10 @@ typedef struct {
     DWORD regs_lin;             /* register block 1; block 0 is at + 400h */
     DWORD vram;                 /* bytes that may be used */
     DWORD fb_sel, regs_sel;     /* selectors of both, made by the 16-bit half */
+    DWORD cur_sel;              /* and of the pointer's image, behind the vram bytes */
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
     volatile DWORD busy;        /* the 32-bit half gave the engine work */
+    volatile DWORD owner;       /* whose values the engine's registers have */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* memory the chip fetches from; 0 pages: none */
     volatile DWORD bm_tail;     /* where the chip shall stop, physical; 0: not used */
@@ -66,17 +73,38 @@ typedef struct {
 #define   CRTC_VBLANK        0x00000001ul
 #define   CRTC_VBLANK_INT    0x00000004ul   /* a blank has begun; 1 clears */
 #define   CRTC_INT_ENABLES   0x2555528Aul   /* the enable bits we keep */
+#define R_CRTC_GEN_CNTL      0x41C
+#define   CRTC_DBL_SCAN      0x01
+#define   CRTC_PIX_WIDTH     0x0700
+#define   CRTC_32BPP         0x0600
+#define R_CUR_CLR0           0x460
+#define R_CUR_CLR1           0x464
+#define R_CUR_OFFSET         0x468
+#define R_CUR_HORZ_VERT_POSN 0x46C
+#define R_CUR_HORZ_VERT_OFF  0x470
 #define R_BUS_CNTL           0x4A0
 #define   BUS_MASTER_DIS     0x00000040ul
 #define   BUS_EXT_REG_EN     0x08000000ul
 #define R_MEM_CNTL           0x4B0
+#define R_DAC_CNTL           0x4C4
+#define   DAC_8BIT_EN        0x0100
 #define R_GEN_TEST_CNTL      0x4D0
+#define   HWCURSOR_ENABLE    0x80
 #define   GUI_ENGINE_ENABLE  0x00000100ul
 #define R_CONFIG_CHIP_ID     0x4E0
 #define R_DST_OFF_PITCH      0x500
 #define R_DST_Y_X            0x50C
 #define R_DST_HEIGHT_WIDTH   0x518
+#define R_DST_BRES_LNTH      0x520      /* starts a line */
+#define R_DST_BRES_ERR       0x524
+#define R_DST_BRES_INC       0x528
+#define R_DST_BRES_DEC       0x52C
 #define R_DST_CNTL           0x530
+#define   DST_X_DIR          0x01       /* to the right */
+#define   DST_Y_DIR          0x02       /* down */
+#define   DST_Y_MAJOR        0x04
+#define   DST_LAST_PEL       0x20
+#define   DST_FORWARD        0x23
 #define R_Z_OFF_PITCH        0x548
 #define R_Z_CNTL             0x54C
 #define R_ALPHA_TST_CNTL     0x550
@@ -86,12 +114,24 @@ typedef struct {
 #define R_SRC_CNTL           0x5B4
 #define   SRC_BM_TO_REGS     0x00000F00ul   /* bus master on, in step with the engine, memory to registers */
 #define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
+#define R_SCALE_OFF          0x5C0
+#define R_SCALE_WIDTH        0x5DC
+#define R_SCALE_HEIGHT       0x5E0
+#define R_SCALE_PITCH        0x5EC      /* pixels */
+#define R_SCALE_X_INC        0x5F0      /* 16 bits of fraction, the last 4 unused */
+#define R_SCALE_Y_INC        0x5F4
+#define R_SCALE_VACC         0x5F8
 #define R_SCALE_3D_CNTL      0x5FC
+#define   SCALE_NEAREST      0x00000141ul   /* scale by repeating pixels, whole colours */
+#define R_SCALE_HACC         0x7C8
 #define R_BM_GUI_TABLE_CMD   0x64C
 #define R_PAT_REG0           0x680
+#define R_PAT_REG1           0x684
 #define R_PAT_CNTL           0x688
+#define   PAT_MONO_8x8       0x00000001ul
 #define R_SC_LEFT_RIGHT      0x6A8
 #define R_SC_TOP_BOTTOM      0x6B4
+#define R_DP_BKGD_CLR        0x6C0
 #define R_DP_FRGD_CLR        0x6C4
 #define R_DP_WRITE_MASK      0x6C8
 #define R_DP_PIX_WIDTH       0x6D0

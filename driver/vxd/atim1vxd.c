@@ -141,6 +141,7 @@ static BOOL init_card(void)
         return FALSE;
     if (vram_size() < info->vram)
         info->vram = vram_size();
+    info->vram -= 4096;         /* for the pointer's image */
     info->agp = on_agp(dev);
     init_bm(dev);
     return TRUE;
@@ -176,7 +177,10 @@ DWORD __stdcall pre_hires_to_vga(REGS *r)
     (void)r;
     for (n = 0; n < 2000000l && ((reg(R_FIFO_STAT) & 0xFFFF) || (reg(R_GUI_STAT) & 1)); n++)
         ;
+    *(volatile BYTE *)(info->regs_lin + R_GEN_TEST_CNTL) &= ~HWCURSOR_ENABLE;
     info->busy = 0;
+    info->owner = OWNER_NONE;
+    info->bm_tail = 0;
     info->reinit = 1;
     return 0;
 }

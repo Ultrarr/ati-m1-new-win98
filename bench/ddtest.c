@@ -1,10 +1,10 @@
 /* DDTEST.EXE - checks the DirectDraw driver against a software model.
  *
- * Fills, copies (also overlapping) and copies with a source colour key, at
+ * Fills, copies (also overlapping, and to another size) and copies with a source colour key, at
  * random places in two video memory surfaces, are repeated in system memory
  * and compared; then flips of three pages, their order and rate. Log:
  * C:\DDTEST.LOG and port E9.
- *   /B 8|16   depth (16)      /N n   blits (3000)      /F n   flips (180)
+ *   /B 8|16|32  depth (16)    /N n   blits (3000)      /F n   flips (180)
  * Exit code: the number of failures.
  * SPDX-License-Identifier: MIT */
 #define INITGUID
@@ -18,7 +18,7 @@ enum { W = 640, H = 480, SW = 320, SH = 240, KEY = 0x25 };
 
 static FILE *f;
 static int bad, bpp = 16;
-static BYTE model[2][SH][SW * 2];
+static BYTE model[2][SH][SW * 4];
 static LPDIRECTDRAWSURFACE s[2];
 
 static void say(const char *fmt, ...)
@@ -55,8 +55,8 @@ static int rnd(int n)
     return (int)((seed >> 16 & 0x7FFF) * (unsigned)n >> 15);
 }
 
-static DWORD get(const BYTE *p) { return bpp == 8 ? *p : *(const WORD *)p; }
-static void put(BYTE *p, DWORD c) { if (bpp == 8) *p = (BYTE)c; else *(WORD *)p = (WORD)c; }
+static DWORD get(const BYTE *p) { return bpp == 8 ? *p : bpp == 16 ? *(const WORD *)p : *(const DWORD *)p; }
+static void put(BYTE *p, DWORD c) { memcpy(p, &c, (size_t)(bpp / 8)); }
 
 /* compares a surface with its model; 1: equal */
 static int same(int i, const char *what, int n)
@@ -82,10 +82,56 @@ static int same(int i, const char *what, int n)
     return ok;
 }
 
+/* the source pixels that may appear in each of n, from a source of sn */
+struct span { int from, to; };
+static void spans(struct span *s, int n, int sn)
+{
+    for (int i = 0; i < n; i++) {
+        double at = (i + .5) * sn / n, off = .01 + i / 4000.;
+        if (sn >= 24 * n)                   /* any pixel of those that fall on it */
+            off = sn * .5 / n;
+        s[i].from = max(0, (int)(at - off));
+        s[i].to = min(sn - 1, (int)(at + off));
+    }
+}
+
+/* After a copy to another size: each pixel must be the nearest one of the
+ * source, give or take what 12 bits of fraction lose. The model takes over
+ * what is there. */
+static int stretched(int to, int from, const RECT *d, const RECT *r, int keyed)
+{
+    int by = bpp / 8, w = d->right - d->left, h = d->bottom - d->top, wrong = 0;
+    int sw = r->right - r->left, sh = r->bottom - r->top;
+    DDSURFACEDESC q = { 0 };
+    q.dwSize = sizeof q;
+    if (!hr(IDirectDrawSurface_Lock(s[to], NULL, &q, DDLOCK_WAIT | DDLOCK_READONLY, NULL), "Lock"))
+        return 0;
+    static struct span col[SW], line[SH];
+    spans(col, w, sw);
+    spans(line, h, sh);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            BYTE *m = model[to][d->top + y] + (d->left + x) * by;
+            DWORD is = get((BYTE *)q.lpSurface + (d->top + y) * q.lPitch + (d->left + x) * by), was = get(m);
+            int ok = 0;
+            for (int v = line[y].from; v <= line[y].to && !ok; v++)
+                for (int u = col[x].from; u <= col[x].to && !ok; u++) {
+                    DWORD c = get(model[from][r->top + v] + (r->left + u) * by);
+                    ok = is == (keyed && c == KEY ? was : c);
+                }
+            if (!ok && !wrong++)
+                say("FAIL %dx%d to %dx%d%s: pixel %d,%d is %lx", sw, sh, w, h, keyed ? ", keyed" : "", x, y, is);
+            put(m, is);
+        }
+    IDirectDrawSurface_Unlock(s[to], NULL);
+    bad += wrong != 0;
+    return !wrong;
+}
+
 static void blits(int count)
 {
-    int by = bpp / 8, done[4] = { 0 };
-    static BYTE tmp[SH][SW * 2];
+    int by = bpp / 8, done[5] = { 0 };
+    static BYTE tmp[SH][SW * 4];
 
     for (int i = 0; i < 2; i++) {
         DDSURFACEDESC d = { 0 };
@@ -101,17 +147,27 @@ static void blits(int count)
         same(i, "write", 0);
     }
     for (int n = 1; n <= count; n++) {
-        int op = rnd(4), to = rnd(2), from = op == 2 ? to : !to;    /* 0 fill, 1 copy, 2 within one, 3 keyed */
+        int op = rnd(bpp == 8 ? 4 : 5), to = rnd(2), from = op == 2 ? to : !to;    /* 0 fill, 1 copy, 2 within one, 3 keyed, 4 to another size */
         int w = 1 + rnd(rnd(3) ? 40 : SW - 1), h = 1 + rnd(rnd(3) ? 40 : SH - 1);
         int x = rnd(SW - w + 1), y = rnd(SH - h + 1), u = rnd(SW - w + 1), v = rnd(SH - h + 1);
         RECT rd = { x, y, x + w, y + h }, rs = { u, v, u + w, v + h };
         HRESULT r;
 
+        if (op == 4) {
+            int keyed = rnd(2);
+            rs.right = u + 1 + rnd(SW - u);
+            rs.bottom = v + 1 + rnd(SH - v);
+            r = IDirectDrawSurface_Blt(s[to], &rd, s[from], &rs, DDBLT_WAIT | (keyed ? DDBLT_KEYSRC : 0), NULL);
+            if (r == DD_OK && !stretched(to, from, &rd, &rs, keyed))
+                return;
+        }
         done[op]++;
-        if (op == 0) {
+        if (op == 4)
+            ;
+        else if (op == 0) {
             DDBLTFX fx = { 0 };
             fx.dwSize = sizeof fx;
-            fx.dwFillColor = (DWORD)(bpp == 8 ? rnd(256) : rnd(256) * 257);
+            fx.dwFillColor = (DWORD)rnd(256) * (bpp == 8 ? 1 : bpp == 16 ? 0x101 : 0x10101);
             r = IDirectDrawSurface_Blt(s[to], &rd, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
             for (int j = 0; j < h; j++)
                 for (int i = 0; i < w; i++)
@@ -130,11 +186,22 @@ static void blits(int count)
             say("FAIL blit %d, kind %d: %lx", n, op, (DWORD)r);
             return;
         }
+        if (n % 5 == 0) {                   /* GDI uses the same engine in between */
+            HDC dc = GetDC(NULL);
+            COLORREF c = n % 2 ? 0xFFFFFF : 0;
+            PatBlt(dc, n % 600, 8, 20, 20, c ? WHITENESS : BLACKNESS);
+            BitBlt(dc, n % 600, 40, 20, 20, dc, n % 600, 8, SRCCOPY);
+            if (GetPixel(dc, n % 600 + 19, 59) != c) {
+                bad++;
+                say("FAIL GDI after blit %d", n);
+            }
+            ReleaseDC(NULL, dc);
+        }
         if ((n % 8 == 0 || n == count) && (!same(0, "after blit", n) || !same(1, "after blit", n)))
             return;
     }
-    say("blits equal to the model: %d fills, %d copies, %d in one surface, %d keyed",
-        done[0], done[1], done[2], done[3]);
+    say("blits equal to the model: %d fills, %d copies, %d in one surface, %d keyed, %d to another size",
+        done[0], done[1], done[2], done[3], done[4]);
 }
 
 static void flips(LPDIRECTDRAWSURFACE front, int count)
@@ -182,7 +249,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     if ((p = strstr(cmd, "/F")))
         nflip = atoi(p + 2);
     f = fopen("C:\\DDTEST.LOG", "wb");
-    if (!f || (bpp != 8 && bpp != 16))
+    if (!f || (bpp != 8 && bpp != 16 && bpp != 32))
         return 255;
 
     WNDCLASSA wc = { 0 };
