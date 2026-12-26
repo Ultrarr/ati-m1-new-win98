@@ -60,7 +60,6 @@ void engine_take(void);          /* before drawing: it may have been ATIM1.DRV's
 BOOL still_shown(DWORD lin);
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
 BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key);
-void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h);
 
 /* atim1d3d.c */
 extern int in_3d;               /* the engine's registers are set for triangles */

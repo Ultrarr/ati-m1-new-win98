@@ -101,7 +101,10 @@ static void wait_for(DWORD upto)
     }
 }
 
-void submit(void)
+/* gives the chip what is in the page. look_after: reads over the bus whether
+ * the chip still runs, which costs more than the rest; without it a chip
+ * that had come to the end waits for the next submit(). */
+static void give(BOOL look_after)
 {
     volatile DESCRIPTOR *d;
     DWORD end = m1->bm_tail;
@@ -124,15 +127,20 @@ void submit(void)
     if (!m1->busy) {            /* seen idle, and at the end */
         m1->busy = 1;
         start_at(end);
-    } else if (!(rd(R_GUI_STAT) & 1))
+    } else if (look_after && !(rd(R_GUI_STAT) & 1))
         resume();
+}
+
+void submit(void)
+{
+    give(TRUE);
 }
 
 /* for need(): the page is full, or in direct mode the FIFO */
 void make_room(int n)
 {
     if (bm) {
-        submit();
+        give(!(page & 3));      /* in a long call for every fourth page */
         if (out + 2 * n > out_end) {
             DWORD next = (page + 1) % npages;
             wait_for(last_of[next]);

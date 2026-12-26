@@ -624,6 +624,7 @@ void leave_3d(void)
 #define V_SPECULAR  4
 #define V_Z         8
 #define V_MIXED     16          /* the colours need arithmetic, see colours() */
+#define V_AFFINE    32          /* W is 1; only choose() adds it */
 static struct {
     DWORD how;
     DWORD xor, and, or;         /* the vertex colour's bits */
@@ -631,6 +632,7 @@ static struct {
     int from;                   /* the first of a vertex's registers that is sent */
     BOOL nothing;               /* no pixel can be drawn */
     BOOL flat, affine;
+    BOOL white;                 /* the vertex has no colour: ocolor is any dword */
     BOOL twice, add, fogged, specular;  /* for V_MIXED */
     DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
     DWORD fog;
@@ -638,6 +640,9 @@ static struct {
 
 static DWORD fvf, stride;       /* of the vertices at hand */
 static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
+static DWORD filling;           /* they are set for clear_rect() with so many bytes a pixel; 0: not */
+static BOOL moved;              /* also where they draw: the surfaces or the viewport */
+static DWORD target_widths, depth_place;        /* for the surfaces drawn to */
 static SURF *bound;             /* the only texture, when another like it can take its place */
 static DWORD at_target, at_depth;       /* where the surfaces drawn to were */
 
@@ -1083,37 +1088,28 @@ static BOOL retexture(const CONTEXT3D *c)
     return TRUE;
 }
 
-/* brings the registers and vs up to the states; FALSE: no target */
-static BOOL prepare(CONTEXT3D *c)
+/* the registers for the surfaces and the viewport; FALSE: no target */
+static BOOL prepare_target(const CONTEXT3D *c)
 {
-    const DWORD *rs = c->rs;
     LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
     const DDPIXELFORMAT *pf;
-    DWORD widths, r3, zc = 0, at, cntl = 0, ofs;
     int x0, y0, x1, y1;
-    BOOL blend, fog, atest;
-    SURF *t, *t2 = NULL;
+    DWORD ofs;
 
     if (!drawable(c->rt))
         return FALSE;
-    make_chain(c);
-    if (!in_3d) {
-        in_3d = 1;
-        known = 0;
-    }
-    owner = c;
-    bound = NULL;
-    at_target = c->rt->lpGbl->fpVidMem;
-    at_depth = z ? z->fpVidMem : 0;
     g = c->rt->lpGbl;
     pf = format_of(c->rt);
     ofs = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8);
     if (!ofs)
         return FALSE;
+    at_target = g->fpVidMem;
+    at_depth = z ? z->fpVidMem : 0;
+    depth_place = z ? place(z->fpVidMem, (DWORD)z->lPitch, 2) : 0;
     set(DST, ofs);
-    widths = target_format(pf);
-    widths |= widths << 8 | widths << 16;
-
+    if (depth_place)
+        set(ZBUF, depth_place);
+    target_widths = target_format(pf) * 0x10101;
     x0 = c->vx > 0 ? c->vx : 0;
     y0 = c->vy > 0 ? c->vy : 0;
     x1 = c->vx + c->vw < g->wWidth ? c->vx + c->vw : g->wWidth;
@@ -1121,6 +1117,30 @@ static BOOL prepare(CONTEXT3D *c)
     vs.nothing = x0 >= x1 || y0 >= y1;
     set(SC_X, (DWORD)(x1 - 1) << 16 | (DWORD)x0);
     set(SC_Y, (DWORD)(y1 - 1) << 16 | (DWORD)y0);
+    moved = 0;
+    return TRUE;
+}
+
+/* brings the registers and vs up to the states; FALSE: no target */
+static BOOL prepare(CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    DWORD widths, r3, zc = 0, at, cntl = 0;
+    BOOL blend, fog, atest;
+    SURF *t, *t2 = NULL;
+
+    make_chain(c);
+    if (!in_3d) {
+        in_3d = 1;
+        known = 0;
+        moved = 1;
+    }
+    if (moved && !prepare_target(c))
+        return FALSE;
+    owner = c;
+    filling = 0;
+    bound = NULL;
+    widths = target_widths;
     set(SRC, 5 << 8 | 5);               /* colours from the 3D pipe */
     set(MIX, 7 << 16 | 7);
     set(DIRS, 3);
@@ -1128,7 +1148,7 @@ static BOOL prepare(CONTEXT3D *c)
     vs.how = 0;
     vs.xor = vs.or = 0;
     vs.and = 0xFFFFFFFF;
-    vs.twice = vs.add = vs.fogged = 0;
+    vs.twice = vs.add = vs.fogged = vs.white = 0;
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     vs.affine = !rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE];
@@ -1136,14 +1156,15 @@ static BOOL prepare(CONTEXT3D *c)
     vs.ocolor = fvf & D3DFVF_DIFFUSE ? 16 : 0;
     vs.ospecular = fvf & D3DFVF_SPECULAR ? fvf & D3DFVF_DIFFUSE ? 20 : 16 : 0;
 
-    if (z && rs[D3DRENDERSTATE_ZENABLE] && (ofs = place(z->fpVidMem, (DWORD)z->lPitch, 2)) != 0) {
-        set(ZBUF, ofs);
+    if (depth_place && rs[D3DRENDERSTATE_ZENABLE]) {
         zc = 1 | test(rs[D3DRENDERSTATE_ZFUNC]) << 4 | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1u << 8 : 0);
         vs.how |= V_Z;
     }
     set(ZCNTL, zc);
 
-    blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0;
+    /* ONE and ZERO is no blending, and the chip can fog then */
+    blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+            (rs[D3DRENDERSTATE_SRCBLEND] != D3DBLEND_ONE || rs[D3DRENDERSTATE_DESTBLEND] != D3DBLEND_ZERO);
     atest = rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
     fog = rs[D3DRENDERSTATE_FOGENABLE] && vs.ospecular;
     vs.specular = rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular;
@@ -1202,7 +1223,13 @@ static BOOL prepare(CONTEXT3D *c)
     set(WIDTHS, widths);
 
     if (vs.twice || vs.add || vs.fogged)
-        vs.how |= V_MIXED;
+        vs.how |= V_MIXED | V_SPECULAR;
+    if (!vs.ocolor) {                   /* white; the masks have it, whatever is read */
+        vs.or |= ~vs.xor & vs.and;
+        vs.and = vs.xor = 0;
+        vs.ocolor = 12;
+        vs.white = 1;
+    }
     at = AT_OUR_ALPHA | 4u << 8;
     if (atest)
         at |= AT_ENABLE | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 4 | (rs[D3DRENDERSTATE_ALPHAREF] & 255) << 16;
@@ -1250,16 +1277,14 @@ static inline DWORD bits(float f)
     return u.d;
 }
 
-static DWORD add_rgb(DWORD a, DWORD b)
+/* each colour at most 255 */
+static inline DWORD add_rgb(DWORD a, DWORD b)
 {
-    DWORD r = 0;
-    for (int i = 0; i < 24; i += 8) {
-        DWORD v = (a >> i & 255) + (b >> i & 255);
-        r |= (v > 255 ? 255 : v) << i;
-    }
-    return r;
+    DWORD rb = (a & 0xFF00FF) + (b & 0xFF00FF), g = (a & 0xFF00) + (b & 0xFF00);
+    DWORD m = rb & 0x1000100, n = g & 0x10000;
+    return ((rb | (m - (m >> 8))) & 0xFF00FF) | ((g | (n - (n >> 8))) & 0xFF00);
 }
-static DWORD mul_rgb(DWORD a, DWORD f)
+static inline DWORD mul_rgb(DWORD a, DWORD f)
 {
     f += f >> 7;
     return ((a & 0xFF00FF) * f >> 8 & 0xFF00FF) | ((a & 0xFF00) * f >> 8 & 0xFF00);
@@ -1269,7 +1294,7 @@ static DWORD mul_rgb(DWORD a, DWORD f)
  * together with blending */
 static DWORD colours(const BYTE *v, DWORD *specular)
 {
-    DWORD d = vs.ocolor ? *(const DWORD *)(v + vs.ocolor) : 0xFFFFFFFF;
+    DWORD d = vs.white ? 0xFFFFFFFF : *(const DWORD *)(v + vs.ocolor);
     DWORD s = vs.ospecular ? *(const DWORD *)(v + vs.ospecular) : A_BITS;
     DWORD f = s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
 
@@ -1280,7 +1305,10 @@ static DWORD colours(const BYTE *v, DWORD *specular)
         sum = add_rgb(sum, d);
     if (vs.fogged) {
         c = (c & A_BITS) | mul_rgb(c, f);
-        sum = add_rgb(mul_rgb(sum, f), mul_rgb(vs.fog, 255 - f));
+        if (sum)
+            sum = mul_rgb(sum, f);
+        if (vs.fog & RGB_BITS)
+            sum = add_rgb(sum, mul_rgb(vs.fog, 255 - f));
     }
     *specular = sum | (s & A_BITS);
     return c;
@@ -1318,7 +1346,7 @@ static inline void send_vertex(int n, const BYTE *v)
     if (how & V_MIXED)
         color = colours(v, &special);
     else {
-        color = vs.ocolor ? *(const DWORD *)(v + vs.ocolor) : 0xFFFFFFFF;
+        color = *(const DWORD *)(v + vs.ocolor);
         color = ((color ^ vs.xor) & vs.and) | vs.or;
         if (how & V_SPECULAR)
             special = *(const DWORD *)(v + vs.ospecular);
@@ -1415,10 +1443,9 @@ static void point(const BYTE *a)
 
 static DWORD fill_mode;
 
-/* The same for the common states with the bus master, compiled once for each
- * set of registers that a vertex has: V_TEXTURE, V_SPECULAR and V_Z are
- * constants in each copy. On a Pentium MMX the driver's own instructions are
- * what limits small triangles.
+/* The same with the bus master, compiled once for each set of registers that
+ * a vertex has: "how" is a constant in each copy. On a Pentium MMX the
+ * driver's own instructions are what limits small triangles.
  *
  * All that the FPU does comes first; the division for the area then runs
  * beside the integer instructions that write the vertices. */
@@ -1426,154 +1453,328 @@ static DWORD fill_mode;
 typedef float __attribute__((may_alias)) FLOAT_BITS;
 typedef union { float f; LONG i; } WORDS;
 
-/* the z are named so that the compiler has them done before */
-ALWAYS void start_division(float *area, const WORDS *z0, const WORDS *z1, const WORDS *z2, DWORD how)
-{
-    if (how & V_Z)
-        __asm__ volatile("" : : "m"(z0->f), "m"(z1->f), "m"(z2->f) : "memory");
-    __asm__ volatile("fld1\n\tfdivp %%st, %%st(1)" : "=t"(*area) : "0"(*area) : "memory");
-}
+/* a vertex in, or on its way to, one of the chip's three slots */
+typedef struct {
+    WORDS x, y, z;
+} CORNER;
 
-/* the FPU's part of a vertex */
-ALWAYS void place_vertex(const BYTE *v, WORDS *x, WORDS *y, WORDS *z, DWORD how)
+/* the FPU's part of it */
+ALWAYS void place_vertex(CORNER *k, const BYTE *v, DWORD how)
 {
     const TLV *p = (const TLV *)v;
-    x->f = p->x + SNAP;
-    y->f = p->y + SNAP;
-    if (how & V_Z)
-        z->f = p->z * (65535.0f / 65536.0f) + 1.0f;
+    k->x.f = p->x + SNAP;
+    k->y.f = p->y + SNAP;
+    if (how & V_Z)              /* 1 + z has z in its 23 low bits */
+        k->z.f = p->z * (65535.0f / 65536.0f) + 1.0f;
 }
 
-ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, WORDS x, WORDS y, WORDS z, DWORD how)
+ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, const CORNER *k, DWORD how)
 {
+    static const WORD second[3] = { INDEX(R_VERTEX2_1), INDEX(R_VERTEX2_2), INDEX(R_VERTEX2_3) };
     const int from = how & V_TEXTURE ? 0 : how & V_SPECULAR ? 3 : how & V_Z ? 4 : 5;
-    DWORD *r = o + 1 - from;
+    DWORD *r = o + 1 - from, y;
 
     *o = (DWORD)(6 - from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + from);
+    o += 8 - from;
     if (how & V_TEXTURE) {
         const DWORD *t = (const DWORD *)(v + vs.ouv);
+        DWORD w = how & V_AFFINE ? 0x3F800000 : ((const DWORD *)v)[3];
         r[0] = t[0];
         r[1] = t[1];
-        r[2] = ((const DWORD *)v)[3];
+        r[2] = w;
+        if (how & V_TEXTURE2) {
+            t = (const DWORD *)(v + vs.ouv2);
+            o[0] = 2u << 16 | second[n];
+            o[1] = t[0];
+            o[2] = t[1];
+            o[3] = w;
+            o += 4;
+        }
     }
-    if (how & V_SPECULAR)
-        r[3] = *(const DWORD *)(v + vs.ospecular);
-    else if (from < 3)
-        r[3] = 0;
+    if (how & V_MIXED) {
+        DWORD special;
+        r[5] = colours(v, &special);
+        r[3] = special;
+    } else {
+        if (how & V_SPECULAR)
+            r[3] = *(const DWORD *)(v + vs.ospecular);
+        else if (from < 3)
+            r[3] = 0;
+        r[5] = ((*(const DWORD *)(v + vs.ocolor) ^ vs.xor) & vs.and) | vs.or;
+    }
     if (how & V_Z)
-        r[4] = __builtin_expect(z.i >> 23 == 127, 1) ? (DWORD)z.i << 9 : z.i < 0x3F800000 ? 0 : 0xFFFF0000;
+        r[4] = __builtin_expect(k->z.i >> 23 == 127, 1) ? (DWORD)k->z.i << 9 : k->z.i < 0x3F800000 ? 0 : 0xFFFF0000;
     else if (from < 4)
         r[4] = 0;
-    r[5] = ((*(const DWORD *)(v + vs.ocolor) ^ vs.xor) & vs.and) | vs.or;
-    r[6] = (DWORD)x.i << 16 | (y.i & 0xFFFF);
-    return o + 8 - from;
+    y = (DWORD)k->y.i;
+    __asm__("" : "+r"(y));              /* not as a word: a prefix costs a clock */
+    r[6] = (DWORD)k->x.i << 16 | (y & 0xFFFF);
+    return o;
 }
 
-#define PER_TRIANGLE 13         /* registers, as need() counts: 26 dwords */
+#define PER_TRIANGLE 20         /* registers, as need() counts, at most: 40 dwords */
 
-/* a list: no vertex is in a slot already */
-ALWAYS void any_list(const BYTE *a, DWORD n, DWORD how)
+#define SIGN 0x80000000u
+
+/* GCC does not see that the first triangle fills all three corners. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+
+/* The triangle of the three slots. fresh: bit n, the chip has not got corner
+ * n yet; flip: the sign bit, when their order is not that of the program's
+ * vertices; first: the slot of the program's first vertex. Slots by
+ * constants, so that everything stays in registers or on the stack. */
+ALWAYS DWORD *corners(DWORD *o, const CORNER *k, const BYTE *v0, const BYTE *v1, const BYTE *v2, DWORD *fresh, DWORD flip, int first, DWORD how)
 {
-    const DWORD size = stride, cull = vs.cull;
+    const DWORD cull = vs.cull;
+    float inverse;
+    WORDS area;
+
+    area.f = (k[0].x.f - k[2].x.f) * (k[1].y.f - k[2].y.f) - (k[0].y.f - k[2].y.f) * (k[1].x.f - k[2].x.f);
+    if (!(area.i & 0x7FFFFFFF) || (cull && ((LONG)(area.i ^ flip) >= 0) == (cull == 1)))
+        return o;
+    if (__builtin_expect(o + 2 * PER_TRIANGLE > out_end, 0)) {
+        out = o;
+        make_room(PER_TRIANGLE);
+        o = out;
+    }
+    inverse = area.f;
+    if (how & V_Z)              /* named so that the compiler has them done before */
+        __asm__ volatile("" : : "m"(k[0].z.f), "m"(k[1].z.f), "m"(k[2].z.f) : "memory");
+    __asm__ volatile("fld1\n\tfdivp %%st, %%st(1)" : "=t"(inverse) : "0"(inverse) : "memory");
+    if (*fresh & 1)
+        o = write_vertex(o, 0, v0, &k[0], how);
+    if (*fresh & 2)
+        o = write_vertex(o, 1, v1, &k[1], how);
+    if (*fresh & 4)
+        o = write_vertex(o, 2, v2, &k[2], how);
+    *fresh = 0;
+    if (__builtin_expect(vs.flat, 0)) {
+        o[0] = INDEX(R_SETUP_CNTL);     /* the first vertex's colour */
+        o[1] = held[SETUP] = (DWORD)(first + 1) << 3;
+        o += 2;
+    }
+    o[0] = INDEX(R_ONE_OVER_AREA_UC);
+    *(FLOAT_BITS *)&o[1] = inverse;
+    return o + 2;
+}
+
+ALWAYS void any_list(const BYTE *v, DWORD n, DWORD how)
+{
+    const DWORD size = stride;
     DWORD *o = out;
 
-    for (; n; n--, a += 3 * size) {
-        const BYTE *b = a + size, *c = b + size;
-        WORDS x[3], y[3], z[3], area;
-        float inverse;
+    for (; n; n--, v += 3 * size) {
+        const BYTE *b = v + size, *c = b + size;
+        CORNER k[3];
+        DWORD fresh = 7;
+        place_vertex(&k[0], v, how);
+        place_vertex(&k[1], b, how);
+        place_vertex(&k[2], c, how);
+        o = corners(o, k, v, b, c, &fresh, 0, 0, how);
+    }
+    out = o;
+}
 
-        place_vertex(a, &x[0], &y[0], &z[0], how);
-        place_vertex(b, &x[1], &y[1], &z[1], how);
-        place_vertex(c, &x[2], &y[2], &z[2], how);
-        area.f = (x[0].f - x[2].f) * (y[1].f - y[2].f) - (y[0].f - y[2].f) * (x[1].f - x[2].f);
-        if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
+/* each vertex takes the slot of the third one before it */
+ALWAYS void any_strip(const BYTE *v, DWORD n, DWORD how)
+{
+    const DWORD size = stride;
+    DWORD *o = out, flip = 0, fresh = 3;
+    CORNER k[3];
+
+    const BYTE *v0 = v, *v1 = v + size, *v2;
+
+    place_vertex(&k[0], v0, how);
+    place_vertex(&k[1], v1, how);
+    v = v1;
+    while (n) {
+#define STEP(slot, first) \
+        v##slot = v += size; \
+        place_vertex(&k[slot], v, how); \
+        fresh |= 1u << slot; \
+        o = corners(o, k, v0, v1, v2, &fresh, flip, first, how); \
+        flip ^= SIGN; \
+        if (!--n) \
+            break;
+        STEP(2, 0)
+        STEP(0, 1)
+        STEP(1, 2)
+#undef STEP
+    }
+    out = o;
+}
+
+/* the first vertex stays, the others take turns */
+ALWAYS void any_fan(const BYTE *v, DWORD n, DWORD how)
+{
+    const DWORD size = stride;
+    DWORD *o = out, fresh = 3;
+    CORNER k[3];
+
+    const BYTE *v0 = v, *v1 = v + size, *v2;
+
+    place_vertex(&k[0], v0, how);
+    place_vertex(&k[1], v1, how);
+    v = v1;
+    while (n) {
+        v2 = v += size;
+        place_vertex(&k[2], v, how);
+        fresh |= 4;
+        o = corners(o, k, v0, v1, v2, &fresh, 0, 1, how);
+        if (!--n)
+            break;
+        v1 = v += size;
+        place_vertex(&k[1], v, how);
+        fresh |= 2;
+        o = corners(o, k, v0, v1, v2, &fresh, SIGN, 2, how);
+        n--;
+    }
+    out = o;
+}
+
+/* step: words from one triangle to the next */
+ALWAYS void any_indexed(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
+{
+    const DWORD size = stride;
+    DWORD *o = out, fresh = 0;
+    int in0 = -1, in1 = -1, in2 = -1;   /* whose vertices the slots have */
+    static const DWORD flips[5] = { 0, SIGN, 0, 0, SIGN };      /* by nb - na, from -2 */
+    const BYTE *v0 = v, *v1 = v, *v2 = v;
+    CORNER k[3];
+
+    for (; n; n--, x += step) {
+        const int a = x[0], b = x[1], c = x[2];
+        int na = in0 == a ? 0 : in1 == a ? 1 : in2 == a ? 2 : -1;
+        int nb = in0 == b ? 0 : in1 == b ? 1 : in2 == b ? 2 : -1;
+        int nc = in0 == c ? 0 : in1 == c ? 1 : in2 == c ? 2 : -1;
+
+#define PLACE(slot, i) { \
+            in##slot = i; \
+            v##slot = v + (size == 32 ? (DWORD)(i) * 32 : (DWORD)(i) * size); \
+            place_vertex(&k[slot], v##slot, how); \
+            fresh |= 1u << slot; \
+        }
+        if ((na & nb & nc) == -1) {
+            PLACE(0, a)
+            PLACE(1, b)
+            PLACE(2, c)
+            fresh = 7;
+            o = corners(o, k, v0, v1, v2, &fresh, 0, 0, how);
             continue;
+        } else {
+#define TAKE(n, o1, o2, i) \
+            if (n < 0) { \
+                if (o1 != 0 && o2 != 0) { \
+                    n = 0; \
+                    PLACE(0, i) \
+                } else if (o1 != 1 && o2 != 1) { \
+                    n = 1; \
+                    PLACE(1, i) \
+                } else { \
+                    n = 2; \
+                    PLACE(2, i) \
+                } \
+            }
+            TAKE(na, nb, nc, a)
+            TAKE(nb, na, nc, b)
+            TAKE(nc, na, nb, c)
+#undef TAKE
+            if (na + nb + nc != 3 || na == nb)
+                continue;               /* a vertex twice */
+        }
+#undef PLACE
+        o = corners(o, k, v0, v1, v2, &fresh, flips[nb - na + 2], na, how);
+    }
+    out = o;
+}
+
+/* A point is a square of one pixel around it: two triangles that differ in
+ * the place of one vertex. */
+ALWAYS void any_points(const BYTE *v, DWORD n, DWORD how)
+{
+    const DWORD size = stride;
+    DWORD *o = out;
+
+    for (; n; n--, v += size) {
+        CORNER k;
+        LONG x, y;
+        place_vertex(&k, v, how);
         if (__builtin_expect(o + 2 * PER_TRIANGLE > out_end, 0)) {
             out = o;
             make_room(PER_TRIANGLE);
             o = out;
         }
-        inverse = area.f;
-        start_division(&inverse, &z[0], &z[1], &z[2], how);
-        o = write_vertex(o, 0, a, x[0], y[0], z[0], how);
-        o = write_vertex(o, 1, b, x[1], y[1], z[1], how);
-        o = write_vertex(o, 2, c, x[2], y[2], z[2], how);
+        x = k.x.i;                      /* in quarters of a pixel */
+        y = k.y.i;
+        k.x.i = x - 2;
+        k.y.i = y - 2;
+        o = write_vertex(o, 0, v, &k, how);
+        k.y.i = y + 2;
+        o = write_vertex(o, 1, v, &k, how);
+        k.x.i = x + 2;
+        o = write_vertex(o, 2, v, &k, how);
         o[0] = INDEX(R_ONE_OVER_AREA_UC);
-        *(FLOAT_BITS *)&o[1] = inverse;
-        o += 2;
+        o[1] = 0xBF800000;              /* -1 */
+        o[2] = INDEX(R_VERTEX(1) + 0x18);
+        o[3] = (DWORD)(x + 2) << 16 | ((y - 2) & 0xFFFF);
+        o[4] = INDEX(R_ONE_OVER_AREA_UC);
+        o[5] = 0x3F800000;
+        o += 6;
     }
     out = o;
-    forget();
 }
 
-/* one of a strip, a fan or an indexed list */
-ALWAYS void any_one(const BYTE *a, const BYTE *b, const BYTE *c, DWORD how)
-{
-    const DWORD cull = vs.cull;
-    WORDS xa, ya, za, xb, yb, zb, xc, yc, zc, area;
-    float inverse;
-    int na, nb, nc;
-    DWORD *o;
+typedef struct {
+    void (*list)(const BYTE *v, DWORD n);
+    void (*strip)(const BYTE *v, DWORD n);
+    void (*fan)(const BYTE *v, DWORD n);
+    void (*indexed)(const BYTE *v, const WORD *x, DWORD n, int step);
+    void (*points)(const BYTE *v, DWORD n);
+} COPY;
+#define MAKE(how) \
+    static void list_##how(const BYTE *v, DWORD n) { any_list(v, n, how); } \
+    static void strip_##how(const BYTE *v, DWORD n) { any_strip(v, n, how); } \
+    static void fan_##how(const BYTE *v, DWORD n) { any_fan(v, n, how); } \
+    static void indexed_##how(const BYTE *v, const WORD *x, DWORD n, int step) { any_indexed(v, x, n, step, how); } \
+    static void points_##how(const BYTE *v, DWORD n) { any_points(v, n, how); }
+#define EACH(m) m(0) m(1) m(3) m(4) m(5) m(7) m(8) m(9) m(11) m(12) m(13) m(15) \
+                m(20) m(21) m(23) m(28) m(29) m(31) \
+                m(33) m(35) m(37) m(39) m(41) m(43) m(45) m(47) m(53) m(55) m(61) m(63)
+EACH(MAKE)
+#define ENTRY(how) [how] = { list_##how, strip_##how, fan_##how, indexed_##how, points_##how },
+static const COPY copies[64] = { EACH(ENTRY) };
+#pragma GCC diagnostic pop
 
-    place_vertex(a, &xa, &ya, &za, how);
-    place_vertex(b, &xb, &yb, &zb, how);
-    place_vertex(c, &xc, &yc, &zc, how);
-    area.f = (xa.f - xc.f) * (yb.f - yc.f) - (ya.f - yc.f) * (xb.f - xc.f);
-    if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
-        return;
-    need(PER_TRIANGLE);
-    o = out;
-    na = slot[0] == a ? 0 : slot[1] == a ? 1 : slot[2] == a ? 2 : -1;
-    nb = slot[0] == b ? 0 : slot[1] == b ? 1 : slot[2] == b ? 2 : -1;
-    nc = slot[0] == c ? 0 : slot[1] == c ? 1 : slot[2] == c ? 2 : -1;
-    inverse = area.f;
-    start_division(&inverse, &za, &zb, &zc, how);
-    if (na < 0) {
-        na = nb != 0 && nc != 0 ? 0 : nb != 1 && nc != 1 ? 1 : 2;
-        slot[na] = a;
-        o = write_vertex(o, na, a, xa, ya, za, how);
-    }
-    if (nb < 0) {
-        nb = na != 0 && nc != 0 ? 0 : na != 1 && nc != 1 ? 1 : 2;
-        slot[nb] = b;
-        o = write_vertex(o, nb, b, xb, yb, zb, how);
-    }
-    if (nc < 0) {
-        nc = 3 - na - nb;
-        slot[nc] = c;
-        o = write_vertex(o, nc, c, xc, yc, zc, how);
-    }
-    o[0] = INDEX(R_ONE_OVER_AREA_UC);
-    *(FLOAT_BITS *)&o[1] = inverse;
-    if (nb != (na == 2 ? 0 : na + 1))
-        o[1] ^= 0x80000000;
-    out = o + 2;
-}
-
-#define COPY(how) \
-    static void list_##how(const BYTE *a, DWORD n) { any_list(a, n, how); } \
-    static void one_##how(const BYTE *a, const BYTE *b, const BYTE *c) { any_one(a, b, c, how); }
-COPY(0) COPY(1) COPY(4) COPY(5) COPY(8) COPY(9) COPY(12) COPY(13)
-static const struct {
-    void (*list)(const BYTE *a, DWORD n);
-    void (*one)(const BYTE *a, const BYTE *b, const BYTE *c);
-} copies[16] = {
-    [0] = { list_0, one_0 }, [1] = { list_1, one_1 }, [4] = { list_4, one_4 }, [5] = { list_5, one_5 },
-    [8] = { list_8, one_8 }, [9] = { list_9, one_9 }, [12] = { list_12, one_12 }, [13] = { list_13, one_13 },
-};
-
-/* what the states ask for; prepare() chose the registers */
-static void (*draw_one)(const BYTE *a, const BYTE *b, const BYTE *c) = triangle;
-static void (*draw_list)(const BYTE *a, DWORD n);       /* NULL: one by one */
+/* the copy for the states; prepare() chose the registers. NULL: slowly */
+static const COPY *fast;
 
 static void choose(void)
 {
-    BOOL solid = fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT;
-    draw_one = triangle;
-    draw_list = NULL;
-    if (bm && solid && vs.how < 16 && copies[vs.how].list && vs.ocolor && !vs.flat && !vs.affine) {
-        draw_one = copies[vs.how].one;
-        draw_list = copies[vs.how].list;
+    const COPY *c = &copies[vs.how | (vs.affine && vs.how & V_TEXTURE ? V_AFFINE : 0)];
+    fast = bm && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT && c->list ? c : NULL;
+}
+
+/* a strip or a fan with indices, as a list */
+static void indexed_strip(const BYTE *v, const WORD *x, DWORD n, BOOL strip)
+{
+    WORD list[3 * 64], *l = list;
+
+    for (DWORD i = 0; i < n; i++) {
+        if (strip) {
+            l[0] = x[i];
+            l[1] = x[i + 1 + (i & 1)];
+            l[2] = x[i + 2 - (i & 1)];
+        } else {
+            l[0] = x[i + 1];
+            l[1] = x[i + 2];
+            l[2] = x[0];
+        }
+        l += 3;
+        if (l == list + 3 * 64 || i + 1 == n) {
+            fast->indexed(v, list, (DWORD)(l - list) / 3, 3);
+            l = list;
+        }
     }
 }
 
@@ -1592,34 +1793,76 @@ static inline void face(const BYTE *a, const BYTE *b, const BYTE *c)
             line(a, b); line(b, c); line(c, a);
         }
     } else
-        draw_one(a, b, c);
+        triangle(a, b, c);
 }
 
 /* ----------------------------------------------------------- commands */
 
+/* A fill between triangles. It leaves the registers known, so that the
+ * triangles after it set only those that differ. */
+static void clear_rect(DWORD to, DWORD bytes, DWORD color, int x0, int y0, int x1, int y1)
+{
+    DWORD w = bytes == 2 ? 4 : 6;
+
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    if (!in_3d) {
+        in_3d = 1;
+        known = 0;
+        filling = 0;
+    }
+    if (filling != bytes) {
+        filling = bytes;
+        set(SCALE3D, 0);
+        set(ZCNTL, 0);
+        set(ALPHA, 0);
+        set(KEY, 0);
+        set(MIX, 7 << 16 | 7);
+        set(SRC, 1 << 8);
+        set(DIRS, 3);
+        set(WIDTHS, 1u << 24 | w << 16 | w << 8 | w);
+        if (!(known >> SC_X & known >> SC_Y & 1)) {
+            set(SC_X, 4095u << 16);
+            set(SC_Y, 16383u << 16);
+        }
+    }
+    if (x0 < (int)(held[SC_X] & 0xFFFF) || x1 > (int)(held[SC_X] >> 16) + 1)
+        set(SC_X, 4095u << 16);
+    if (y0 < (int)(held[SC_Y] & 0xFFFF) || y1 > (int)(held[SC_Y] >> 16) + 1)
+        set(SC_Y, 16383u << 16);
+    if (held[DST] != to || held[FOG] != color || !(known >> DST & known >> FOG & 1)) {
+        set(DST, to);
+        set(FOG, color);                /* the foreground colour */
+    }
+    need(2);
+    put(R_DST_Y_X, (DWORD)x0 << 16 | (DWORD)y0);
+    put(R_DST_HEIGHT_WIDTH, (DWORD)(x1 - x0) << 16 | (DWORD)(y1 - y0));
+}
+
 static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
 {
     LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
-    const DDPIXELFORMAT *pf;
-    DWORD to, zto = 0, color = p->dwFillColor, depth = 0;
+    DWORD to = 0, zto = 0, bytes = 0, color = p->dwFillColor, depth = 0;
     RECT whole = { c->vx, c->vy, c->vx + c->vw, c->vy + c->vh };
     const RECT *r = p->Rects;
 
     if (!drawable(c->rt))
         return;
     g = c->rt->lpGbl;
-    pf = format_of(c->rt);
-    to = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8);
-    if (pf->dwRGBBitCount == 16)
-        color = pf->dwGBitMask == 0x7E0 ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
-                                        : (color >> 16 & 0x8000) | (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 0x1F);
+    if (p->dwFlags & D3DCLEAR_TARGET) {
+        const DDPIXELFORMAT *pf = format_of(c->rt);
+        bytes = pf->dwRGBBitCount / 8;
+        to = place(g->fpVidMem, (DWORD)g->lPitch, bytes);
+        if (bytes == 2)
+            color = pf->dwGBitMask == 0x7E0
+                        ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
+                        : (color >> 16 & 0x8000) | (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 0x1F);
+    }
     if (z && p->dwFlags & D3DCLEAR_ZBUFFER) {
         float v = p->dvFillDepth;
         zto = place(z->fpVidMem, (DWORD)z->lPitch, 2);
         depth = v <= 0 ? 0 : v >= 1 ? 0xFFFF : (DWORD)(v * 65535.0f);
     }
-    if (in_3d)
-        leave_3d();
     if (!n) {
         r = &whole;
         n = 1;
@@ -1627,10 +1870,10 @@ static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
     for (; n; n--, r++) {
         int x0 = r->left > 0 ? r->left : 0, y0 = r->top > 0 ? r->top : 0;
         int x1 = r->right < g->wWidth ? r->right : g->wWidth, y1 = r->bottom < g->wHeight ? r->bottom : g->wHeight;
-        if (to && p->dwFlags & D3DCLEAR_TARGET)
-            fill(to, pf->dwRGBBitCount / 8, color, x0, y0, x1 - x0, y1 - y0);
+        if (to)
+            clear_rect(to, bytes, color, x0, y0, x1, y1);
         if (zto)
-            fill(zto, 2, depth, x0, y0, x1 - x0, y1 - y0);
+            clear_rect(zto, 2, depth, x0, y0, x1, y1);
     }
 }
 
@@ -1774,8 +2017,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
     c->used = ++tick;
     engine_take();
     /* a texture's colour key can change without a command */
-    if (owner != c || !in_3d || texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType || !c->rt ||
-        c->rt->lpGbl->fpVidMem != at_target || (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth)
+    if (owner != c || !in_3d || !c->rt || c->rt->lpGbl->fpVidMem != at_target ||
+        (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth) {
+        stale = STALE;
+        moved = 1;
+    } else if (texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType)
         stale = STALE;
     forget();                           /* other vertices at the same addresses */
     fvf = d->dwVertexType;
@@ -1835,6 +2081,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             }
             q = (const BYTE *)s;
             stale = STALE;
+            moved = 1;
             break;
         }
         case D3DDP2OP_SETRENDERTARGET: {
@@ -1847,6 +2094,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             }
             q = (const BYTE *)s;
             stale = STALE;
+            moved = 1;
             break;
         }
         case D3DDP2OP_WINFO:
@@ -1863,6 +2111,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             clear(c, (const D3DHAL_DP2CLEAR *)q, n);
             q += 16 + n * sizeof(RECT);
             stale = STALE;
+            moved = 1;
             break;
         case D3DDP2OP_TEXBLT:
             for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2TEXBLT))
@@ -1875,9 +2124,14 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         /* ---- points and lines */
         case D3DDP2OP_POINTS:
             READY()
-            for (i = 0; i < n; i++, q += 4)
-                for (DWORD k = 0; k < ((const WORD *)q)[0]; k++)
-                    point(V(((const WORD *)q)[1] + k));
+            for (i = 0; i < n; i++, q += 4) {
+                w = V(((const WORD *)q)[1]);
+                if (fast && !vs.nothing)
+                    fast->points(w, ((const WORD *)q)[0]);
+                else
+                    for (DWORD k = 0; k < ((const WORD *)q)[0]; k++, w += size)
+                        point(w);
+            }
             break;
         case D3DDP2OP_LINELIST:
             READY()
@@ -1924,9 +2178,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_TRIANGLELIST:
             READY()
             w = V(*(const WORD *)q);
-            if (!vs.nothing && draw_list)
-                draw_list(w, n);
-            else if (!vs.nothing)
+            if (vs.nothing)
+                ;
+            else if (fast)
+                fast->list(w, n);
+            else
                 for (i = 0; i < n; i++, w += 3 * size)
                     face(w, w + size, w + 2 * size);
             q += 2;
@@ -1934,7 +2190,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_TRIANGLESTRIP:
             READY()
             w = V(*(const WORD *)q);
-            if (!vs.nothing)
+            if (vs.nothing)
+                ;
+            else if (fast)
+                fast->strip(w, n);
+            else
                 for (i = 0; i < n; i++, w += size) {
                     if (i & 1)
                         face(w, w + 2 * size, w + size);
@@ -1946,7 +2206,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_TRIANGLEFAN:
             READY()
             w = V(*(const WORD *)q);
-            if (!vs.nothing)
+            if (vs.nothing)
+                ;
+            else if (fast)
+                fast->fan(w, n);
+            else
                 for (i = 1; i <= n; i++)
                     face(w + i * size, w + (i + 1) * size, w);
             q += 2;
@@ -1954,7 +2218,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_INDEXEDTRIANGLELIST:
             READY()
             x = (const WORD *)q;
-            for (i = 0; i < n; i++, x += 4)
+            if (fast && !vs.nothing) {
+                fast->indexed(v, x, n, 4);
+                x += 4 * n;
+            } else for (i = 0; i < n; i++, x += 4)
                 face(V(x[0]), V(x[1]), V(x[2]));
             q = (const BYTE *)x;
             break;
@@ -1962,7 +2229,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             READY()
             w = V(*(const WORD *)q);
             x = (const WORD *)(q + 2);
-            for (i = 0; i < n; i++, x += 3)
+            if (fast && !vs.nothing) {
+                fast->indexed(w, x, n, 3);
+                x += 3 * n;
+            } else for (i = 0; i < n; i++, x += 3)
                 face(w + x[0] * size, w + x[1] * size, w + x[2] * size);
             q = (const BYTE *)x;
             break;
@@ -1970,7 +2240,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             READY()
             w = V(*(const WORD *)q);
             x = (const WORD *)(q + 2);
-            for (i = 0; i < n; i++, x++) {
+            if (fast && !vs.nothing) {
+                indexed_strip(w, x, n, 1);
+                x += n;
+            } else for (i = 0; i < n; i++, x++) {
                 if (i & 1)
                     face(w + x[0] * size, w + x[2] * size, w + x[1] * size);
                 else
@@ -1982,14 +2255,18 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             READY()
             w = V(*(const WORD *)q);
             x = (const WORD *)(q + 2);
-            for (i = 1; i <= n; i++)
+            if (fast && !vs.nothing)
+                indexed_strip(w, x, n, 0);
+            else for (i = 1; i <= n; i++)
                 face(w + x[i] * size, w + x[i + 1] * size, w + x[0] * size);
             q = (const BYTE *)(x + n + 2);
             break;
         case D3DDP2OP_TRIANGLEFAN_IMM:
             READY()
             w = (const BYTE *)((DWORD)(q + 4 + 3) & ~3u);
-            for (i = 1; i <= n; i++)
+            if (fast && !vs.nothing)
+                fast->fan(w, n);
+            else for (i = 1; i <= n; i++)
                 face(w + i * size, w + (i + 1) * size, w);
             q = w + (n + 2) * size;
             break;
