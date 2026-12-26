@@ -1,0 +1,63 @@
+Драйвер ATI Rage Mobility M1 для Windows 98 (atim1)
+
+ЭТО ПРОБНАЯ ВЕРСИЯ. Она проверена только в эмуляторе 86Box, на настоящем
+ноутбуке и на настоящей Windows 98 её ещё никто не запускал. Возможно, что
+Windows с ней не загрузится. Как вернуться назад, написано ниже: прочтите до
+установки.
+
+Для каких карт: 1002:4C4D (Mobility M1, AGP), 1002:4C52 (Mobility M1, PCI),
+настольные Rage Pro 1002:4750 и 1002:4742.
+
+ПЕРЕД УСТАНОВКОЙ
+
+1. Сохраните важные файлы с ноутбука.
+2. В режиме MS-DOS сделайте копию реестра и настроек:
+     md C:\COPY
+     attrib -r -h -s C:\WINDOWS\SYSTEM.DAT
+     attrib -r -h -s C:\WINDOWS\USER.DAT
+     copy C:\WINDOWS\SYSTEM.DAT C:\COPY
+     copy C:\WINDOWS\USER.DAT C:\COPY
+     copy C:\WINDOWS\SYSTEM.INI C:\COPY
+     copy C:\WINDOWS\WIN.INI C:\COPY
+3. На старом драйвере запустите TESTS\D3BENCH.EXE и TESTS\GDITEST.EXE и
+   сохраните журналы C:\D3BENCH.LOG и C:\GDITEST.LOG: с ними будем сравнивать.
+
+УСТАНОВКА
+
+1. Скопируйте папку DRIVER на жёсткий диск, например в C:\ATIM1.
+2. Экран -> Свойства -> Настройка -> Дополнительно -> Адаптер -> Изменить.
+3. Выберите показ списка всех драйверов, затем "Установить с диска" и папку
+   C:\ATIM1.
+4. Выберите "ATI Rage Mobility M1 (atim1)" и перезагрузите ноутбук.
+
+ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
+
+Экран портится, но Windows работает: верните прежний драйвер тем же путём.
+
+Windows не загружается: включите ноутбук, держите F8 (или Ctrl) и выберите
+"Safe mode" (защита от сбоев). Там верните прежний драйвер.
+
+Не помогло: в том же меню выберите "Command prompt only" и верните копии:
+     attrib -r -h -s C:\WINDOWS\SYSTEM.DAT
+     attrib -r -h -s C:\WINDOWS\USER.DAT
+     copy C:\COPY\SYSTEM.DAT C:\WINDOWS
+     copy C:\COPY\USER.DAT C:\WINDOWS
+     copy C:\COPY\SYSTEM.INI C:\WINDOWS
+     copy C:\COPY\WIN.INI C:\WINDOWS
+
+Пропал или портится указатель мыши: в C:\WINDOWS\SYSTEM.INI в раздел
+[display] добавьте строку HwCursor=0 и перезагрузите ноутбук.
+
+ПРОВЕРКА
+
+Программы из папки TESTS пишут журналы в корень C:\. Полный список того, что
+проверить, в файле docs/LAPTOP.md в репозитории. Для начала:
+     GDITEST.EXE             окна: верно ли рисует и как быстро
+     GDITEST.EXE /M          картинки в видеопамяти
+     DDTEST.EXE /B 16        DirectDraw
+     D3DTEST.EXE             Direct3D, 49 сцен
+     D3BENCH.EXE             скорость Direct3D
+
+ЛИЦЕНЗИЯ
+
+Драйвер основан на vmdisp9x, лицензия MIT: файл LICENSE.TXT.

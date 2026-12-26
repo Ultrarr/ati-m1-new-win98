@@ -60,6 +60,7 @@ jobs:
           if [ -d driver/build ]; then
             mkdir out/driver
             cp driver/build/atim1.{drv,vxd,inf} driver/build/atim1dd.dll out/driver/
+            python3 ci/package.py out/atim1.zip
           fi
 
       - uses: actions/upload-artifact@v4

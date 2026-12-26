@@ -98,6 +98,8 @@ static DWORD field(DWORD v8, DWORD mask)
 static DWORD texel(int kind, int level, DWORD x, DWORD y)
 {
     DWORD bx = x << level >> 3, by = y << level >> 3, k = bx * 5 + by * 3;
+    if (kind == TMIPS)
+        k += level * 7;                         /* to see which level was drawn */
     if (kind == TLIGHT) {                       /* a light map: grey, darker to the right */
         DWORD g = 255 - bx * 32;
         return ((bx ^ by) & 1 ? 0x80000000 : 0xFF000000) | g << 16 | g << 8 | g;
@@ -337,6 +339,26 @@ static void s_mips(void)
     for (int i = 0, x = 0, s = 128; s >= 8; x += s, s /= 2, i++)
         quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
 }
+/* a light map of one level over it */
+static void s_two_mips(void)
+{
+    tex(1, TLIGHT);
+    op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2);
+    s_mips();
+}
+static void s_two_mips_new(void)        /* after somebody wrote to the light map */
+{
+    DDSURFACEDESC2 d;
+    ZeroMemory(&d, sizeof d);
+    d.dwSize = sizeof d;
+    if (SUCCEEDED(IDirectDrawSurface7_Lock(on->tex[TLIGHT], NULL, &d, DDLOCK_WAIT, NULL))) {
+        for (DWORD y = 0; y < d.dwHeight; y++)
+            for (DWORD x = 0; x < d.dwWidth; x++)
+                ((WORD *)((BYTE *)d.lpSurface + (LONG)y * d.lPitch))[x] ^= 0x0FFF;
+        IDirectDrawSurface7_Unlock(on->tex[TLIGHT], NULL);
+    }
+    s_two_mips();
+}
 static void s_z(void)
 {
     struct vtx v[4] = { at(0, 0, 0, 1, 0xFFFF0000, NONE, 0, 0), at(W, 0, 1, 1, 0xFFFF0000, NONE, 1, 0),
@@ -447,6 +469,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_small, 14), S(s_two_small, 20),
     S(s_indexed, 14),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
+    S(s_two_mips, 34), S(s_two_mips_new, 34),
 };
 
 static void defaults(void)

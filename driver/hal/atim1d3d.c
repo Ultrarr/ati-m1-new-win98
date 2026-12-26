@@ -317,6 +317,46 @@ static LPVIDMEM heap_of(LPDDRAWI_DIRECTDRAW_GBL dd, BOOL nonlocal)
     return NULL;
 }
 
+/* The chip has one field for the smallest level of both textures of a
+ * triangle. A light map has one level, and the texture under it would lose
+ * its small ones: the light map gets a copy that has them too, in one block
+ * in the same kind of memory. Like the texture itself seen from afar, they
+ * have every second texel of the level above. With little memory left, the
+ * copy starts at half the size. */
+#define CHAINS 64
+static struct { SURF copy; LPDDRAWI_DDRAWSURFACE_LCL of; DWORD lin; LPVIDMEM heap; BOOL old; } chains[CHAINS];
+static BOOL no_chains;          /* the memory was full: not before some is freed */
+
+static void free_chain(int i)
+{
+    if (!chains[i].of)
+        return;
+    submit();
+    engine_wait();
+    VidMemFree(chains[i].heap->lpHeap, chains[i].lin);
+    chains[i].of = NULL;
+}
+
+static BOOL free_chains(void)
+{
+    BOOL any = FALSE;
+    for (int i = 0; i < CHAINS; i++)
+        if (chains[i].of) {
+            free_chain(i);
+            any = TRUE;
+        }
+    owner = NULL;
+    return any;
+}
+
+static int find_chain(const SURF *t)
+{
+    for (int i = 0; i < CHAINS; i++)
+        if (chains[i].of == t->lcl)
+            return i;
+    return -1;
+}
+
 /* Textures are placed here and not by DDRAW: the chip wants each level at a
  * multiple of 8 bytes and its rows close together, while DDRAW gives rows of
  * at least 8 bytes, or puts what follows a level of 4 bytes 4 bytes further.
@@ -340,6 +380,7 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
         all += (g->wWidth * bits / 8 * g->wHeight + 7) & ~7u;
     }
+again:
     for (nonlocal = 0; nonlocal < 2 && !p; nonlocal++) {
         if (nonlocal && (!agp.size || caps & (DDSCAPS_LOCALVIDMEM | DDSCAPS_3DDEVICE)))
             break;
@@ -348,6 +389,9 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
             p = HeapVidMemAllocAligned(heap, all, 1, &a, NULL);
     }
     if (!p) {
+        no_chains = 1;
+        if (free_chains())
+            goto again;
         d->ddRVal = DDERR_OUTOFVIDEOMEMORY;
         return HANDLED;
     }
@@ -491,6 +535,12 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
                 owner = NULL;
         }
     }
+    no_chains = 0;
+    for (int i = 0; i < CHAINS; i++)
+        if (chains[i].of == l) {
+            free_chain(i);
+            owner = NULL;
+        }
     /* the handle may be gone already */
     if (l->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE))
         for (int i = 0; i < PAGES; i++)
@@ -709,6 +759,11 @@ static DWORD light(const CONTEXT3D *c, const SURF *t, BOOL alpha_matters)
     return r | S3_MODULATE;
 }
 
+static BOOL two_textures(DWORD op)
+{
+    return op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA;
+}
+
 static SURF *texture(const CONTEXT3D *c, int stage)
 {
     DWORD h = c->tss[stage][D3DTSS_TEXTUREMAP];
@@ -798,6 +853,9 @@ void texels_change(DWORD lin)
 {
     DWORD ofs = lin - agp.lin + agp.ofs;
     texels_changed = 1;
+    for (int i = 0; i < CHAINS; i++)
+        if (chains[i].of && (!lin || chains[i].of->lpGbl->fpVidMem == lin))
+            chains[i].old = 1;
     if (!lin)
         nshadows = 0, shadow_used = M1_SHADOWS;     /* the next one starts anew */
     for (int i = 0; i < nshadows; i++)
@@ -861,6 +919,126 @@ static SURF *shadow(SURF *t)
     return c;
 }
 
+/* a chain in AGP memory, by the CPU: the engine cannot draw there */
+static void shrink(const SURF *n, const SURF *t, const BYTE *from, BYTE *to, DWORD bytes)
+{
+    for (int l = 0; l < n->levels; l++) {
+        int lw = n->lw > l ? n->lw - l : 0, lh = n->lh > l ? n->lh - l : 0;
+        for (DWORD y = 0; y < 1u << lh; y++) {
+            const BYTE *row = from + (y << (t->lh - lh) << t->lw) * bytes;
+            for (DWORD x = 0; x < 1u << lw; x++, to += bytes)
+                if (bytes == 2)
+                    *(WORD *)to = ((const WORD *)row)[x << (t->lw - lw)];
+                else
+                    *(DWORD *)to = ((const DWORD *)row)[x << (t->lw - lw)];
+        }
+    }
+}
+
+/* a chain in the chip's own memory, by the chip */
+static void shrink_blt(const SURF *n, const SURF *t, DWORD bytes)
+{
+    DWORD from = t->ofs[0];             /* the last level that is wide enough */
+    int fw = t->lw, fh = t->lh;
+    if (in_3d)
+        leave_3d();
+    for (int l = 0; l < n->levels; l++) {
+        int lw = n->lw > l ? n->lw - l : 0, lh = n->lh > l ? n->lh - l : 0;
+        RECT s = { 0, 0, 1 << fw, 1 << fh }, d = { 0, 0, 1 << lw, 1 << lh };
+        if (lw >= 3) {
+            stretch(place(m1->fb_lin + n->ofs[l], bytes << lw, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL);
+            from = n->ofs[l];
+            fw = lw;
+            fh = lh;
+            continue;
+        }
+        /* narrower than the engine's shortest pitch: row by row */
+        for (int y = 0; y < 1 << lh; y++) {
+            DWORD row = n->ofs[l] + ((DWORD)y * bytes << lw);
+            d.left = (LONG)((row & 7) / bytes);
+            d.right = d.left + (1 << lw);
+            d.bottom = 1;
+            s.top = y << (fh - lh);
+            s.bottom = s.top + 1;
+            stretch(place(m1->fb_lin + (row & ~7u), 64 * bytes, bytes), bytes, &d, m1->fb_lin + from, bytes << fw, &s, NULL);
+        }
+    }
+}
+
+/* the levels of a copy in one block; the bytes it takes */
+static DWORD lay_out(SURF *n, const SURF *t, int half, DWORD bytes)
+{
+    DWORD all = 0;
+    *n = *t;
+    n->lw -= half;
+    n->lh -= n->lh ? half : 0;
+    n->size -= half;
+    for (n->levels = 0; n->levels <= n->size && n->levels < LEVELS; n->levels++) {
+        int lw = n->lw > n->levels ? n->lw - n->levels : 0, lh = n->lh > n->levels ? n->lh - n->levels : 0;
+        if (lw < 3 && lh > 3)
+            break;                      /* too many small blits */
+        n->ofs[n->levels] = all;
+        all += bytes << (lw + lh);
+    }
+    n->close = n->levels;
+    return (all + 7) & ~7u;
+}
+
+/* before the registers are set: the copy of the second texture that has
+ * small levels, when the first one has them and the second has not */
+static void make_chain(const CONTEXT3D *c)
+{
+    ALIGNMENT a = { 8, 8, { 0, 0 } };
+    DWORD op = c->tss[1][D3DTSS_COLOROP], bytes, lin = 0;
+    SURF *t, *t2, *n;
+    int i;
+
+    if (!two_textures(op) || c->tss[0][D3DTSS_MIPFILTER] <= D3DTFP_NONE)
+        return;
+    t = texture(c, 0);
+    t2 = texture(c, 1);
+    if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || t2->chip == 7)
+        return;
+    i = find_chain(t2);
+    if (i >= 0 && !chains[i].old)
+        return;
+    bytes = t2->chip == 6 ? 4 : 2;
+    if (i < 0) {
+        LPVIDMEM heap = heap_of(c->dd->lpGbl, t2->agp);
+        if (no_chains || !heap)
+            return;
+        for (i = 0; i < CHAINS && chains[i].of; i++)
+            ;
+        if (i == CHAINS)
+            return;
+        n = &chains[i].copy;
+        for (int half = 0; half < 2 && !lin; half++)
+            lin = HeapVidMemAllocAligned(heap, lay_out(n, t2, half, bytes), 1, &a, NULL);
+        if (!lin) {
+            no_chains = 1;
+            return;
+        }
+        for (int l = 0; l < n->levels; l++)
+            n->ofs[l] += t2->agp ? lin - agp.lin + agp.ofs : lin - m1->fb_lin;
+        chains[i].heap = heap;
+        chains[i].lin = lin;
+        chains[i].of = t2->lcl;
+    }
+    chains[i].old = 0;
+    texels_changed = 1;
+    n = &chains[i].copy;
+    if (!t2->agp) {
+        shrink_blt(n, t2, bytes);
+        return;
+    }
+    for (int k = 0; k < nshadows; k++)
+        if (shadows[k].of == n)
+            shadows[k].of = NULL;
+    submit();
+    engine_wait();
+    shrink(n, t2, (const BYTE *)(t2->ofs[0] - agp.ofs + agp.lin), (BYTE *)chains[i].lin, bytes);
+}
+
 /* DDRAW reserved the AGP heap: after each mode set */
 static DWORD WINAPI UpdateNonLocalHeap(LPDDHAL_UPDATENONLOCALHEAPDATA d)
 {
@@ -918,6 +1096,7 @@ static BOOL prepare(CONTEXT3D *c)
 
     if (!drawable(c->rt))
         return FALSE;
+    make_chain(c);
     if (!in_3d) {
         in_3d = 1;
         known = 0;
@@ -979,8 +1158,13 @@ static BOOL prepare(CONTEXT3D *c)
         DWORD n = c->tss[0][D3DTSS_TEXCOORDINDEX] & 0xFFFF, n2 = c->tss[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
         vs.how |= V_TEXTURE;
         vs.ouv = uv_offset((int)n);
-        if (op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA)
+        if (two_textures(op))
             t2 = texture(c, 1);
+        if (t2 && t->levels > 1 && c->tss[0][D3DTSS_MIPFILTER] > D3DTFP_NONE) {
+            int i = find_chain(t2);
+            if (i >= 0 && !chains[i].old)
+                t2 = &chains[i].copy;
+        }
         if (t2 && t2->agp && !t->agp)
             t2 = shadow(t2);
         else if (t2 && t->agp && !t2->agp) {
@@ -1922,9 +2106,9 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         c.dwSize = sizeof c;
         c.dwMinTextureWidth = c.dwMinTextureHeight = 1;
         c.dwMaxTextureWidth = c.dwMaxTextureHeight = 1024;
-        /* the scissors cut off what lies outside of the viewport */
-        c.dvGuardBandLeft = c.dvGuardBandTop = -2048.0f;
-        c.dvGuardBandRight = c.dvGuardBandBottom = 2047.0f;
+        /* No guard band, although the chip clips up to 2048 pixels outside
+         * by itself: with one, win98rw's Direct3D also sends the triangles
+         * that lie outside the viewport altogether (3DMark2000, Game 2: 15.4 frames a second, not 17.4). */
         c.dwFVFCaps = 2;
         c.dwTextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
                             D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_BLENDTEXTUREALPHA;

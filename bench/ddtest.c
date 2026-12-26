@@ -204,7 +204,7 @@ static void blits(int count)
         done[0], done[1], done[2], done[3], done[4]);
 }
 
-static void flips(LPDIRECTDRAWSURFACE front, int count)
+static void flips(LPDIRECTDRAWSURFACE front, int count, DWORD how)
 {
     LPDIRECTDRAWSURFACE back;
     DDSCAPS c = { DDSCAPS_BACKBUFFER };
@@ -217,7 +217,7 @@ static void flips(LPDIRECTDRAWSURFACE front, int count)
         fx.dwSize = sizeof fx;
         fx.dwFillColor = (DWORD)(n & 0xFF);
         if (!hr(IDirectDrawSurface_Blt(back, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), "fill of the back page") ||
-            !hr(IDirectDrawSurface_Flip(front, NULL, DDFLIP_WAIT), "Flip"))
+            !hr(IDirectDrawSurface_Flip(front, NULL, DDFLIP_WAIT | how), "Flip"))
             return;
         if (n == 9)
             t0 = GetTickCount();
@@ -235,7 +235,7 @@ static void flips(LPDIRECTDRAWSURFACE front, int count)
         }
     }
     DWORD ms = GetTickCount() - t0;
-    say("%d flips in %lu ms: %lu.%lu a second", count, ms, count * 1000 / ms, count * 10000 / ms % 10);
+    say("%d flips%s in %lu ms: %lu.%lu a second", count, (LPSTR)(how ? " at once" : ""), ms, count * 1000 / ms, count * 10000 / ms % 10);
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
@@ -291,7 +291,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 hr(IDirectDrawSurface_SetColorKey(s[0], DDCKEY_SRCBLT, &key), "SetColorKey") &&
                 hr(IDirectDrawSurface_SetColorKey(s[1], DDCKEY_SRCBLT, &key), "SetColorKey"))
                 blits(count);
-            flips(front, nflip);
+            flips(front, nflip, 0);
+            DDCAPS caps = { .dwSize = sizeof caps };
+            if (IDirectDraw_GetCaps(dd, &caps, NULL) == DD_OK && caps.dwCaps2 & DDCAPS2_FLIPNOVSYNC)
+                flips(front, nflip, DDFLIP_NOVSYNC);
         }
     }
     IDirectDraw_RestoreDisplayMode(dd);

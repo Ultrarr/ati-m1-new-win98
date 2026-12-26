@@ -133,15 +133,16 @@ static void show(DWORD lin)
 static DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
 {
     DWORD to = d->lpSurfTarg->lpGbl->fpVidMem;
+    BOOL now = d->dwFlags & DDFLIP_NOVSYNC;     /* benchmarks: whatever the beam does */
 
     /* the page must be drawn and the last flip done; DDRAW calls again */
-    if (flip_waits() || engine_busy()) {
+    if ((!now && flip_waits()) || engine_busy()) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
     show(to);
     flip_from = d->lpSurfCurr->lpGbl->fpVidMem;
-    flip_pending = 1;
+    flip_pending = !now;
     d->ddRVal = DD_OK;
     return HANDLED;
 }
@@ -238,11 +239,11 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 /* A copy to another size, each pixel from the nearest one. key: the source
  * colour that is not drawn. The chip counts source pixels with 12 bits of
  * fraction. TRUE: done, or nothing to do. */
-static BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, const LPDDRAWI_DDRAWSURFACE_GBL src, const RECT *from, const DWORD *key)
+BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key)
 {
     DWORD w = (DWORD)(to->right - to->left), h = (DWORD)(to->bottom - to->top);
     DWORD sw = (DWORD)(from->right - from->left), sh = (DWORD)(from->bottom - from->top);
-    DWORD at = src->fpVidMem + (DWORD)from->top * (DWORD)src->lPitch + (DWORD)from->left * bytes - m1->fb_lin;
+    DWORD at = lin + (DWORD)from->top * pitch + (DWORD)from->left * bytes - m1->fb_lin;
     DWORD skip = (at & 7) / bytes, xinc, yinc, xs, ys, code = bytes == 2 ? 4 : 6;
 
     if (bytes == 1 || !sw || !sh || sw > 4000 || sh > 4000 || w > 4000 || h > 4000)
@@ -263,7 +264,7 @@ static BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, const LPDDRAWI_DDRAW
     put(R_DST_OFF_PITCH, dop);
     put(R_SCALE_3D_CNTL, SCALE_NEAREST);
     put(R_SCALE_OFF, at & ~7u);
-    put(R_SCALE_PITCH, (DWORD)src->lPitch / bytes);
+    put(R_SCALE_PITCH, pitch / bytes);
     put(R_SCALE_WIDTH, sw + skip);
     put(R_SCALE_HEIGHT, sh);
     put(R_SCALE_X_INC, xinc);
@@ -341,7 +342,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         return HANDLED;
     }
     if (scaled) {
-        if (!stretch(dop, bytes, (const RECT *)&d->rDest, src, (const RECT *)&d->rSrc,
+        if (!stretch(dop, bytes, (const RECT *)&d->rDest, src->fpVidMem, (DWORD)src->lPitch, (const RECT *)&d->rSrc,
                      d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL)) {
             engine_wait();                  /* DDRAW does it with the CPU */
             return NOTHANDLED;
