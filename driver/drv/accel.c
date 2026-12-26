@@ -1,6 +1,7 @@
 /* GDI by the drawing engine: BitBlt's fills with a plain or a two-coloured
  * brush and copies inside the video memory, Output's lines one pixel wide,
- * rectangles and scan lines, all with any raster operation. Everything else goes to the DIB engine, which draws with the CPU.
+ * rectangles and scan lines, all with any raster operation, and ExtTextOut's
+ * text. Everything else goes to the DIB engine, which draws with the CPU.
  *
  * The 32-bit half (hal/) uses the same engine. Whoever draws and does not
  * own it (m1->owner) waits until it is idle and sets the registers it relies
@@ -34,7 +35,8 @@
 #define SRC_COLOR   0
 #define SRC_PATTERN 1
 #define SRC_SCREEN  2
-static const DWORD dp_src[3] = { 0x00000100ul, 0x00010100ul, 0x00000300ul };
+#define SRC_TEXT    3                   /* one bit a pixel from HOST_DATA */
+static const DWORD dp_src[4] = { 0x00000100ul, 0x00010100ul, 0x00000300ul, 0x00020100ul };
 
 /* the operation under way */
 static WORD     op_src;
@@ -56,6 +58,8 @@ static BYTE FAR *regs;
 
 /* DP_MIX by the result for (source, destination) = 11, 10, 01, 00 */
 static const BYTE mixes[16] = { 1, 15, 14, 4, 13, 0, 5, 8, 12, 6, 3, 9, 7, 10, 11, 2 };
+#define TEXT        16                  /* the index of: the colour where a bit is set, elsewhere nothing */
+#define TEXT_MIX    0x00070003ul
 
 #pragma code_seg( _TEXT )
 
@@ -95,7 +99,8 @@ static BOOL TakeEngine( void )
     WR( R_DP_WRITE_MASK, 0xFFFFFFFFul );
     WR( R_SC_LEFT_RIGHT, SC_ALL_X );
     WR( R_SC_TOP_BOTTOM, SC_ALL_Y );
-    WR( R_DP_PIX_WIDTH, 1ul << 24 | w << 16 | w << 8 | w );
+    WR( R_DP_PIX_WIDTH, w << 8 | w );   /* one bit a pixel from HOST_DATA; the high bit is on the left */
+    WR( R_HOST_CNTL, HOST_BYTE_ALIGN );
     screen_place = (DWORD)(wScreenPitch / 8) << 22;
     WR( R_DST_OFF_PITCH, now_to = screen_place );
     WR( R_SRC_OFF_PITCH, now_from = screen_place );
@@ -127,7 +132,7 @@ static BOOL TwoColours( BYTE FAR *px )
                     have = 2;
                 } else if( v != op_colour[1] )
                     return( FALSE );
-                bits |= 1 << x;
+                bits |= 0x80 >> x;
             }
         }
         ((BYTE *)op_pat)[y] = bits;
@@ -145,18 +150,12 @@ static void PlainColour( DWORD v )
  * background colour where it is set, from the left. */
 static BOOL Mono( BYTE FAR *line, LPDRAWMODE lpMode )
 {
-    WORD    y, x;
-    BYTE    bits, v;
+    WORD    y;
 
     if( !lpMode )
         return( FALSE );
-    for( y = 0; y < 8; y++, line += 4 ) {
-        v = *line;
-        bits = 0;
-        for( x = 0; x < 8; x++, v >>= 1 )
-            bits = bits << 1 | v & 1;
-        ((BYTE *)op_pat)[y] = bits;
-    }
+    for( y = 0; y < 8; y++, line += 4 )
+        ((BYTE *)op_pat)[y] = *line;
     PlainColour( lpMode->TextColor );
     op_colour[1] = lpMode->bkColor;
     if( wBpp < 32 )
@@ -256,7 +255,7 @@ static void SetUp( WORD index )
     if( to_place != now_to )
         WR( R_DST_OFF_PITCH, now_to = to_place );
     if( index != now_index )
-        WR( R_DP_MIX, (DWORD)mixes[now_index = index] << 16 | mixes[index] );
+        WR( R_DP_MIX, (now_index = index) == TEXT ? TEXT_MIX : (DWORD)mixes[index] << 16 | mixes[index] );
     if( op_src != now_src ) {
         WR( R_DP_SRC, dp_src[now_src = op_src] );
         now_color = ~op_colour[0];
@@ -266,7 +265,7 @@ static void SetUp( WORD index )
         WR( R_PAT_REG1, op_pat[1] );
         WR( R_DP_BKGD_CLR, op_colour[0] );
         WR( R_DP_FRGD_CLR, now_color = op_colour[1] );
-    } else if( op_src == SRC_COLOR && op_colour[0] != now_color )
+    } else if( op_src != SRC_SCREEN && op_colour[0] != now_color )
         WR( R_DP_FRGD_CLR, now_color = op_colour[0] );
 }
 
@@ -274,7 +273,7 @@ static void SetUp( WORD index )
  * a Pentium MMX these calls are what limits small operations. */
 #define PREPARE( index ) \
     if( op_src != now_src || (index) != now_index || op_src == SRC_PATTERN || to_place != now_to || \
-        (op_src == SRC_COLOR && op_colour[0] != now_color) ) \
+        (op_src != SRC_SCREEN && op_colour[0] != now_color) ) \
         SetUp( index ); \
     else \
         m1->busy = 1
@@ -571,4 +570,141 @@ WORD WINAPI __loadds Output( LPDIBENGINE lpDev, WORD style, WORD n, LPPOINT lpPo
         return( 1 );
     WaitEngine();
     return( DIB_Output( lpDev, style, n, lpPoints, lpPen, lpBrush, lpMode, lpClip ) );
+}
+
+/* glyphs.asm */
+extern struct {
+    LPSTR       string;                 /* characters, bytes or words */
+    LPSHORT     widths;                 /* their advances, or NULL: those of the font */
+    WORD        font;                   /* its selector */
+    WORD        glyphs, advance;        /* the offsets of its tables: where each glyph is, and its width */
+    WORD        number;                 /* of glyphs */
+    WORD        limit;                  /* the last byte of the font's segment */
+    WORD        wide;                   /* the characters are words */
+    WORD        count;
+    int         x, y;                   /* of the base line */
+    RECT        clip;
+    WORD        fifo;
+    BYTE FAR    *regs;
+    WORD        clipped;                /* the scissors are set */
+} text;
+#pragma aux text "_text_job";
+extern void __cdecl DrawGlyphs( void );
+extern WORD LimitOf( WORD sel );
+#pragma aux LimitOf = ".386p" "xor eax, eax" "movzx edx, dx" "lsl eax, edx" "cmp eax, 0FFFFh" \
+    "jbe small" "mov ax, 0FFFFh" "small:" parm [dx] value [ax] modify exact [ax dx];
+
+#ifndef ETO_OPAQUE
+#define ETO_OPAQUE      0x0002
+#define ETO_CLIPPED     0x0004
+#endif
+#define ETO_WORDS       0x0010          /* the string has numbers of glyphs, a word each */
+#define ETO_PACKED      0x0100          /* the font's glyphs have rows of whole bytes (C1_BYTE_PACKED) */
+#define ETO_NOTHING     0x0200          /* seen with no string and an opaque rectangle */
+/* The two fonts Windows 98 has then. A bitmap font (words, from its dfType
+ * on): the glyphs' offsets are as in its file, where 66 bytes come before,
+ * and those are in the segment too. */
+#define FILE_HEADER     0x42
+#define OLD_GLYPHS      0x52            /* 256 of them */
+#define OLD_WIDTHS      0x252
+/* and one of glyphs that GDI made from a TrueType font */
+typedef struct {
+    WORD        version, format, number;
+    DWORD       glyphs, widths;
+} NEWFONT;
+#define NEW_VERSION     0x400
+
+static BOOL Text( LPDIBENGINE lpDev, int x, int y, LPRECT lpClip, LPSTR lpString, int count, LPFONTINFO lpFont,
+                  LPDRAWMODE lpMode, LPSHORT lpWidths, LPRECT lpOpaque, WORD options )
+{
+    WORD    ofs = (WORD)(DWORD)lpFont;
+    NEWFONT FAR *f = (NEWFONT FAR *)lpFont;
+
+    if( count < 0 || !lpMode || options & ~(ETO_OPAQUE | ETO_CLIPPED | ETO_WORDS | ETO_PACKED | ETO_NOTHING) )
+        return( FALSE );
+    if( count ) {
+        if( !lpString || !lpFont || !(options & ETO_PACKED) || options & ETO_NOTHING || lpMode->Rop2 != COPY + 1 ||
+            (lpMode->bkMode != TRANSPARENT_BK && !lpOpaque) || lpMode->TBreakExtra || lpMode->BreakExtra || lpMode->CharExtra )
+            return( FALSE );
+        if( options & ETO_WORDS ) {
+            if( f->version != NEW_VERSION || f->format != 1 || ofs || f->glyphs > 0xFFFF || f->widths > 0xFFFF )
+                return( FALSE );
+            text.glyphs = (WORD)f->glyphs;
+            text.advance = (WORD)f->widths;
+            text.number = f->number;
+            text.wide = 1;
+        } else {
+            if( f->version || ofs != FILE_HEADER )
+                return( FALSE );
+            text.glyphs = FILE_HEADER + OLD_GLYPHS;
+            text.advance = FILE_HEADER + OLD_WIDTHS;
+            text.number = 256;
+            text.wide = 0;
+        }
+        text.font = (WORD)((DWORD)lpFont >> 16);
+        text.limit = LimitOf( text.font );
+        if( text.number > 0x4000 || text.glyphs > text.limit || text.number * 2 > text.limit - text.glyphs ||
+            text.advance > text.limit || text.number * 2 > text.limit - text.advance )
+            return( FALSE );
+    }
+    if( x < -FAR_OFF || x > FAR_OFF || y < -FAR_OFF || y > FAR_OFF || !Target( lpDev ) )
+        return( FALSE );
+
+    clip.left = clip.top = 0;
+    clip.right = to_w;
+    clip.bottom = to_h;
+    if( lpClip ) {
+        if( lpClip->left > 0 )
+            clip.left = lpClip->left;
+        if( lpClip->top > 0 )
+            clip.top = lpClip->top;
+        if( lpClip->right < clip.right )
+            clip.right = lpClip->right;
+        if( lpClip->bottom < clip.bottom )
+            clip.bottom = lpClip->bottom;
+    }
+    if( clip.left >= clip.right || clip.top >= clip.bottom )
+        return( TRUE );
+
+    BEGIN();
+    if( lpOpaque ) {
+        PlainColour( lpMode->bkColor );
+        PREPARE( COPY );
+        Box( lpOpaque->left, lpOpaque->top, lpOpaque->right, lpOpaque->bottom );
+    }
+    if( count ) {
+        PlainColour( lpMode->TextColor );
+        op_src = SRC_TEXT;
+        PREPARE( TEXT );
+        if( ROOM( 1 ) ) {
+            DIRECTION( DST_FORWARD );
+            text.string = lpString;
+            text.widths = lpWidths;
+            text.count = count;
+            text.x = x;
+            text.y = y;
+            text.clip = clip;
+            text.fifo = fifo;
+            text.regs = regs;
+            text.clipped = 0;
+            DrawGlyphs();
+            fifo = text.fifo;
+            if( text.clipped && ROOM( 2 ) ) {
+                WR( R_SC_LEFT_RIGHT, SC_ALL_X );
+                WR( R_SC_TOP_BOTTOM, SC_ALL_Y );
+            }
+        }
+    }
+    END();
+    return( TRUE );
+}
+
+DWORD WINAPI __loadds ExtTextOut( LPDIBENGINE lpDev, int x, int y, LPRECT lpClip, LPSTR lpString, int count,
+                                  LPFONTINFO lpFont, LPDRAWMODE lpMode, LPTEXTXFORM lpXForm, LPSHORT lpWidths,
+                                  LPRECT lpOpaque, WORD options )
+{
+    if( Text( lpDev, x, y, lpClip, lpString, count, lpFont, lpMode, lpWidths, lpOpaque, options ) )
+        return( 0 );                    /* as the DIB engine's */
+    WaitEngine();                       /* for a bitmap in video memory */
+    return( DIB_ExtTextOut( lpDev, x, y, lpClip, lpString, count, lpFont, lpMode, lpXForm, lpWidths, lpOpaque, options ) );
 }

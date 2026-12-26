@@ -12,13 +12,13 @@ C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(
 CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
 
 DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer bitmaps
-OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/sswhook.obj
+OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/glyphs.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
 all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1.inf
 
 $(B)/%.obj: drv/%.c m1info.h drv/m1drv.h | $(B)
 	$(C16) -fo=$@ $<
-$(B)/u4d.obj $(B)/dibwait.obj: $(B)/%.obj: drv/%.asm | $(B)
+$(B)/u4d.obj $(B)/dibwait.obj $(B)/glyphs.obj: $(B)/%.obj: drv/%.asm | $(B)
 	wasm -q -fo=$@ $<
 # without the jumps for what drv/ has itself
 $(B)/dibthunk.asm: $(V)/dibthunk.asm Makefile | $(B)
