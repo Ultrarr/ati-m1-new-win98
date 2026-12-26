@@ -114,7 +114,16 @@ typedef struct {
 #define R_SRC_CNTL           0x5B4
 #define   SRC_BM_TO_REGS     0x00000F00ul   /* bus master on, in step with the engine, memory to registers */
 #define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
+#define R_SCALE_OFF          0x5C0
+#define R_SCALE_WIDTH        0x5DC
+#define R_SCALE_HEIGHT       0x5E0
+#define R_SCALE_PITCH        0x5EC      /* pixels */
+#define R_SCALE_X_INC        0x5F0      /* 16 bits of fraction, the last 4 unused */
+#define R_SCALE_Y_INC        0x5F4
+#define R_SCALE_VACC         0x5F8
 #define R_SCALE_3D_CNTL      0x5FC
+#define   SCALE_NEAREST      0x00000141ul   /* scale by repeating pixels, whole colours */
+#define R_SCALE_HACC         0x7C8
 #define R_BM_GUI_TABLE_CMD   0x64C
 #define R_PAT_REG0           0x680
 #define R_PAT_REG1           0x684

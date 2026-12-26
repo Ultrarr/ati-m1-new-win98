@@ -235,15 +235,68 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
     return HANDLED;
 }
 
+/* A copy to another size, each pixel from the nearest one. key: the source
+ * colour that is not drawn. The chip counts source pixels with 12 bits of
+ * fraction. TRUE: done, or nothing to do. */
+static BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, const LPDDRAWI_DDRAWSURFACE_GBL src, const RECT *from, const DWORD *key)
+{
+    DWORD w = (DWORD)(to->right - to->left), h = (DWORD)(to->bottom - to->top);
+    DWORD sw = (DWORD)(from->right - from->left), sh = (DWORD)(from->bottom - from->top);
+    DWORD at = src->fpVidMem + (DWORD)from->top * (DWORD)src->lPitch + (DWORD)from->left * bytes - m1->fb_lin;
+    DWORD skip = (at & 7) / bytes, xinc, yinc, xs, ys, code = bytes == 2 ? 4 : 6;
+
+    if (bytes == 1 || !sw || !sh || sw > 4000 || sh > 4000 || w > 4000 || h > 4000)
+        return FALSE;
+    xinc = ((sw << 16) + w / 2) / w & ~15u;
+    yinc = ((sh << 16) + h / 2) / h & ~15u;
+    if (xinc >= 255u << 16 || yinc >= 255u << 16)
+        return FALSE;
+    /* from the middle of the first pixel; the register goes to 16 */
+    xs = xinc < 24u << 16 ? xinc / 2 : 12u << 16;
+    ys = yinc < 24u << 16 ? yinc / 2 : 12u << 16;
+    need(22);
+    if (!bm)
+        m1->busy = 1;
+    put(R_DP_PIX_WIDTH, pix_width(bytes) | code << 28);
+    put(R_DP_MIX, 7 << 16 | 3);
+    put(R_DP_SRC, 5 << 8);                          /* the scaler */
+    put(R_DST_OFF_PITCH, dop);
+    put(R_SCALE_3D_CNTL, SCALE_NEAREST);
+    put(R_SCALE_OFF, at & ~7u);
+    put(R_SCALE_PITCH, (DWORD)src->lPitch / bytes);
+    put(R_SCALE_WIDTH, sw + skip);
+    put(R_SCALE_HEIGHT, sh);
+    put(R_SCALE_X_INC, xinc);
+    put(R_SCALE_Y_INC, yinc);
+    put(R_SCALE_HACC, ((skip << 16) + xs) & ~15u);
+    put(R_SCALE_VACC, ys & ~15u);
+    if (key) {
+        /* unlike the texture unit, the scaler compares 8 bits a colour */
+        DWORD k = *key, r = k >> 11 & 31, g = k >> 5 & 63, b = k & 31;
+        if (bytes == 2)
+            k = (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | b << 3 | b >> 2;
+        put(R_CLR_CMP_CLR, k);
+    }
+    put(R_CLR_CMP_MASK, 0xFFFFFF);
+    put(R_CLR_CMP_CNTL, key ? 2u << 24 | 5 : 0);
+    put(R_DST_CNTL, DST_FORWARD);
+    put(R_DST_Y_X, (DWORD)to->left << 16 | (DWORD)to->top);
+    put(R_DST_HEIGHT_WIDTH, w << 16 | h);           /* starts it */
+    put(R_SCALE_3D_CNTL, 0);
+    put(R_CLR_CMP_MASK, 0xFFFFFFFF);
+    return TRUE;
+}
+
 static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 {
-    LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src;
+    LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src = NULL;
     const DWORD known = DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYSRCOVERRIDE |
                         DDBLT_ASYNC | DDBLT_WAIT | DDBLT_DONOTWAIT;
     const DWORD fills = DDBLT_COLORFILL | DDBLT_DEPTHFILL;
     DWORD bytes = format_of(d->lpDDDestSurface)->dwRGBBitCount / 8;
     int w = d->rDest.right - d->rDest.left, h = d->rDest.bottom - d->rDest.top;
     DWORD dop, sop = 0;
+    BOOL scaled = FALSE;
     int dx = d->rDest.left, dy = d->rDest.top, sx = 0, sy = 0, dir = 3;
 
     /* also when DDRAW has to do it */
@@ -263,7 +316,10 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         sop = place(src->fpVidMem, src->lPitch, bytes);
         sx = d->rSrc.left;
         sy = d->rSrc.top;
-        if (!sop || d->rSrc.right - sx != w || d->rSrc.bottom - sy != h)
+        if (!sop)
+            return NOTHANDLED;
+        scaled = d->rSrc.right - sx != w || d->rSrc.bottom - sy != h;
+        if (scaled && dop == sop)           /* it may overlap */
             return NOTHANDLED;
         /* overlapping: from the end that is not overwritten first */
         if (dop == sop && (dy > sy || (dy == sy && dx > sx)))
@@ -282,6 +338,15 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 
     if (!(d->dwFlags & DDBLT_WAIT) && !has_room()) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
+        return HANDLED;
+    }
+    if (scaled) {
+        if (!stretch(dop, bytes, (const RECT *)&d->rDest, src, (const RECT *)&d->rSrc,
+                     d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL)) {
+            engine_wait();                  /* DDRAW does it with the CPU */
+            return NOTHANDLED;
+        }
+        submit();
         return HANDLED;
     }
     need(14);
