@@ -63,8 +63,9 @@ void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h);
 
 /* atim1d3d.c */
 extern int in_3d;               /* the engine's registers are set for triangles */
-extern int texels_changed;      /* somebody else wrote to a texture */
 void leave_3d(void);
+void agp_start(void);
+void texels_change(DWORD lin);  /* somebody else writes to the texture there; 0: to any */
 const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s);
 BOOL d3d_can_create(LPDDSURFACEDESC s);
 DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d);

@@ -71,12 +71,12 @@ def dll(b):
         raise ValueError(hex(rva))
 
     imports, exports, relocs = u32(b, opt + 104), u32(b, opt + 96), u32(b, opt + 136)
-    # KERNEL32 is at the same place in every process, other DLLs are not
+    # KERNEL32 and DDRAW are at the same place in every process, other DLLs are not
     used, i = set(), at(imports) if imports else 0
     while i and u32(b, i + 12):
         used.add(b[at(u32(b, i + 12)):].split(b"\0", 1)[0].decode().upper())
         i += 20
-    check(used <= {"KERNEL32.DLL"}, f"atim1dd.dll imports from KERNEL32 at most: {sorted(used)}")
+    check(used <= {"KERNEL32.DLL", "DDRAW.DLL"}, f"atim1dd.dll imports from KERNEL32 and DDRAW at most: {sorted(used)}")
     check(relocs != 0, "atim1dd.dll can be relocated")
     e = at(exports)
     found = [b[at(u32(b, at(u32(b, e + 32)) + 4 * i)):].split(b"\0", 1)[0].decode() for i in range(u32(b, e + 24))]

@@ -36,13 +36,23 @@ THE SOFTWARE.
 /* In the memory of the VxD, so that DDRAW can read it at any time */
 typedef struct {
     DDHALINFO_t                 info;
-    VIDMEM_t                    heap;
+    VIDMEM_t                    heap[2];
     DDHAL_DDCALLBACKS_t         dd;
     DDHAL_DDSURFACECALLBACKS_t  surf;
     DDHAL_DDPALETTECALLBACKS_t  pal;
     DDHAL_DDEXEBUFCALLBACKS_t   exe;
     DDHALMODEINFO_t             modes[M1_MODES];
 } HALDATA;
+
+/* What may not lie in AGP memory: all but textures that are only read. The
+ * engine draws and copies in its own memory alone. */
+#define NOT_IN_AGP (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER | DDSCAPS_FLIP | \
+                    DDSCAPS_OFFSCREENPLAIN | DDSCAPS_OVERLAY | DDSCAPS_3DDEVICE | DDSCAPS_ZBUFFER)
+/* missing in vmdisp9x's headers */
+#define CAPS2_NONLOCALVIDMEM     0x200ul
+#define CAPS2_NONLOCALVIDMEMCAPS 0x400ul    /* blits from there have caps of their own: none */
+#define SCAPS_LOCALVIDMEM        0x10000000ul
+#define SCAPS_NONLOCALVIDMEM     0x20000000ul
 
 static const DD32BITDRIVERDATA_t dll = { "atim1dd.dll", "DriverInit", 0 };
 static LPDDHAL_SETINFO SetInfo = NULL;
@@ -69,6 +79,7 @@ BOOL DDCreateDriverObject( int bReset )
     M1CB32 FAR  *cb = &m1->cb;
     DWORD       used;
     WORD        i, bytes = (WORD)m1->bpp / 8;
+    BOOL        agp = m1->agp && cb->d3d_global && bytes > 1;
 
     if( !SetInfo || !m1->width )
         return( FALSE );
@@ -114,7 +125,7 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.dwNumModes = m1->nmodes;
     h->info.lpModeInfo = h->modes;
 
-    /* the screen, and one heap in all the memory behind it */
+    /* the screen, a heap in all the memory behind it, and one in AGP memory */
     used = (m1->pitch * m1->height + 4095) & ~4095ul;
     h->info.vmiData.fpPrimary       = m1->fb_lin;
     h->info.vmiData.dwDisplayWidth  = m1->width;
@@ -125,10 +136,18 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.vmiData.dwTextureAlign   = 8;
     h->info.vmiData.dwZBufferAlign   = 16;          /* 16 bits a pixel at any screen depth */
     h->info.vmiData.dwNumHeaps      = 1;
-    h->info.vmiData.pvmList         = &h->heap;
-    h->heap.dwFlags = VIDMEM_ISLINEAR;
-    h->heap.fpStart = m1->fb_lin + used;
-    h->heap.fpEnd   = m1->fb_lin + m1->vram - 1;
+    h->info.vmiData.pvmList         = h->heap;
+    h->heap[0].dwFlags = VIDMEM_ISLINEAR;
+    h->heap[0].fpStart = m1->fb_lin + used;
+    h->heap[0].fpEnd   = m1->fb_lin + m1->vram - 1;
+    if( agp ) {
+        /* DDRAW finds the addresses and tells UpdateNonLocalHeap (hal/) */
+        h->info.vmiData.dwNumHeaps = 2;
+        h->heap[0].fpEnd  -= M1_SHADOWS;
+        h->heap[1].dwFlags = VIDMEM_ISLINEAR | VIDMEM_ISNONLOCAL | VIDMEM_ISWC;
+        h->heap[1].fpEnd   = M1_AGP_HEAP - 1;
+        h->heap[1].ddsCaps.dwCaps = h->heap[1].ddsCapsAlt.dwCaps = NOT_IN_AGP;
+    }
 
     h->info.ddCaps.dwSize         = sizeof( h->info.ddCaps );
     h->info.ddCaps.dwCaps         = DDCAPS_GDI | DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_COLORKEY;
@@ -143,6 +162,10 @@ BOOL DDCreateDriverObject( int bReset )
         h->info.ddCaps.ddsCaps.dwCaps |= DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_MIPMAP;
         *(DWORD FAR *)&h->info.lpD3DGlobalDriverData = cb->d3d_global;
         *(DWORD FAR *)&h->info.lpD3DHALCallbacks     = cb->d3d_callbacks;
+    }
+    if( agp ) {
+        h->info.ddCaps.dwCaps2        |= CAPS2_NONLOCALVIDMEM | CAPS2_NONLOCALVIDMEMCAPS;
+        h->info.ddCaps.ddsCaps.dwCaps |= SCAPS_LOCALVIDMEM | SCAPS_NONLOCALVIDMEM;
     }
     if( cb->GetDriverInfo ) {
         *(DWORD FAR *)&h->info.GetDriverInfo = cb->GetDriverInfo;

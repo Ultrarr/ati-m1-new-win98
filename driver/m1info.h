@@ -4,11 +4,13 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   3
+#define M1_VERSION   4
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
 #define M1_BM_PAGES  64         /* for the bus master: 16 KB of table, the rest packets */
+#define M1_AGP_HEAP  0x1000000ul    /* address space for textures in AGP memory */
+#define M1_SHADOWS   0x40000ul  /* AGP: the end of the video memory, for copies of textures */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -41,6 +43,7 @@ typedef struct {
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* memory the chip fetches from; 0 pages: none */
     volatile DWORD bm_tail;     /* where the chip shall stop, physical; 0: not used */
+    DWORD agp;                  /* the chip is on the AGP */
     DWORD nmodes;
     M1MODE modes[M1_MODES];
     M1CB32 cb;
@@ -49,6 +52,8 @@ typedef struct {
 
 /* Registers, offsets from regs_lin. Names and values as in the MIT-licensed
  * drivers of DRM and X.org. */
+#define R_AGP_BASE           0x148
+#define R_AGP_CNTL           0x14C      /* the aperture's size */
 #define R_BM_GUI_TABLE       0x1B8
 #define R_VERTEX(n)          (0x240 + (n) * 0x20)    /* S T W SPEC Z ARGB X_Y */
 #define R_VERTEX2_1          0x328      /* S T W of the second texture */

@@ -34,7 +34,8 @@ static DWORD *first;                    /* what the chip was not given yet */
 static DWORD count, done;               /* descriptors given and finished */
 static DWORD last_of[MAX_PAGES];        /* count after the page's last descriptor */
 
-#define barrier() __asm__ volatile("" : : : "memory")
+/* A locked access empties the write buffers, also those for write combining. */
+#define write_out() __asm__ volatile("lock; addl $0, (%%esp)" : : : "memory", "cc")
 
 static void take_page(DWORD n)
 {
@@ -114,7 +115,7 @@ void submit(void)
     d->from = m1->bm_phys + ((DWORD)first - m1->bm_lin);
     d->command = (DWORD)(out - first) * 4 | HOLD | LAST;
     d->zero = 0;
-    barrier();
+    write_out();                /* the packets, and texels the CPU has written */
     if (count)
         table[(count - 1) % SLOTS].command &= ~LAST;
     last_of[page] = ++count;
