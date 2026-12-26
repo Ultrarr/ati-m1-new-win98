@@ -1,5 +1,5 @@
 /* GDI by the drawing engine: BitBlt's fills with a plain or a two-coloured
- * brush and copies of the screen onto itself, Output's lines one pixel wide,
+ * brush and copies inside the video memory, Output's lines one pixel wide,
  * rectangles and scan lines, all with any raster operation. Everything else goes to the DIB engine, which draws with the CPU.
  *
  * The 32-bit half (hal/) uses the same engine. Whoever draws and does not
@@ -29,8 +29,14 @@
 static DWORD    op_src;                 /* DP_SRC */
 static DWORD    op_colour[2], op_pat[2];    /* the second colour where a bit is set */
 
+/* what is drawn on: the screen or a bitmap in video memory */
+static int      to_w, to_h;
+static BOOL     to_screen;
+static DWORD    screen_place, to_place, from_place;     /* DST_OFF_PITCH, SRC_OFF_PITCH */
+
 /* what the registers hold while the engine is ours */
 static DWORD    now_mix, now_src, now_color;
+static DWORD    now_to, now_from;
 static WORD     now_dir;
 static WORD     fifo;                   /* free entries, at least */
 static BYTE FAR *regs;
@@ -40,9 +46,10 @@ static const BYTE mixes[16] = { 1, 15, 14, 4, 13, 0, 5, 8, 12, 6, 3, 9, 7, 10, 1
 
 #pragma code_seg( _TEXT )
 
-#define WR( r, v ) Write32( regs + (r), v )
+#define WR( r, v ) (fifo--, Write32( regs + (r), v ))
 
-/* The engine takes n more registers. FALSE: it hangs. */
+/* The engine takes n more registers. FALSE: it hangs. Asking takes a read
+ * over the bus, so what is not used counts for the next one. */
 static BOOL Room( WORD n )
 {
     long    i;
@@ -52,7 +59,6 @@ static BOOL Room( WORD n )
             return( FALSE );
         fifo = *(volatile WORD FAR *)(regs + R_GUI_STAT + 2) & 0x3FF;
     }
-    fifo -= n;
     return( TRUE );
 }
 
@@ -77,8 +83,9 @@ static BOOL TakeEngine( void )
     WR( R_SC_LEFT_RIGHT, SC_ALL_X );
     WR( R_SC_TOP_BOTTOM, SC_ALL_Y );
     WR( R_DP_PIX_WIDTH, 1ul << 24 | w << 16 | w << 8 | w );
-    WR( R_DST_OFF_PITCH, (DWORD)(wScreenPitch / 8) << 22 );
-    WR( R_SRC_OFF_PITCH, (DWORD)(wScreenPitch / 8) << 22 );
+    screen_place = (DWORD)(wScreenPitch / 8) << 22;
+    WR( R_DST_OFF_PITCH, now_to = screen_place );
+    WR( R_SRC_OFF_PITCH, now_from = screen_place );
     WR( R_PAT_CNTL, PAT_MONO_8x8 );
     now_mix = now_src = 0xFFFFFFFFul;
     now_dir = 0xFFFF;
@@ -136,16 +143,51 @@ static BOOL TakeBrush( BYTE FAR *lpBrush, LPDRAWMODE lpMode )
     return( TwoColours( lpBrush + BRUSH_BITS ) );
 }
 
-/* May the engine draw on this device now? */
-static BOOL OnScreen( LPDIBENGINE lpDev )
+#define InVideo( p ) (IsDevBmp( p ) && (p)->deFlags & VRAM)
+
+/* May the engine draw on this device now? Sets to_*. */
+static BOOL Target( LPDIBENGINE lpDev )
 {
-    return( lpDev == lpDriverPDevice && wEnabled && !(lpDev->deFlags & BUSY) &&
-            (m1->owner == OWNER_GDI || TakeEngine()) );
+    if( !wEnabled || lpDriverPDevice->deFlags & BUSY )
+        return( FALSE );
+    to_screen = lpDev == lpDriverPDevice;
+    if( !to_screen && !InVideo( lpDev ) )
+        return( FALSE );
+    if( m1->owner != OWNER_GDI && !TakeEngine() )
+        return( FALSE );
+    if( to_screen ) {
+        to_w = wScreenX;
+        to_h = wScreenY;
+        to_place = screen_place;
+    } else {
+        to_w = lpDev->deWidth;
+        to_h = lpDev->deHeight;
+        to_place = ((DEVBMP FAR *)lpDev)->off_pitch;
+    }
+    return( TRUE );
+}
+
+/* May it copy this rectangle from there? Sets from_place. */
+static BOOL Source( LPDIBENGINE lpDev, int x, int y, WORD w, WORD h )
+{
+    int     dw, dh;
+
+    if( lpDev == lpDriverPDevice ) {
+        dw = wScreenX;
+        dh = wScreenY;
+        from_place = screen_place;
+    } else if( lpDev && InVideo( lpDev ) ) {
+        dw = lpDev->deWidth;
+        dh = lpDev->deHeight;
+        from_place = ((DEVBMP FAR *)lpDev)->off_pitch;
+    } else
+        return( FALSE );
+    return( x >= 0 && y >= 0 && x < dw && y < dh && w <= dw - x && h <= dh - y );
 }
 
 static void Begin( void )
 {
-    if( bSoftCursor ) {
+    if( bSoftCursor && to_screen ) {
         WaitEngine();
         DIB_BeginAccess( lpDriverPDevice, 0, 0, wScreenX, wScreenY, CURSOREXCLUDE );
     }
@@ -153,7 +195,7 @@ static void Begin( void )
 
 static void End( void )
 {
-    if( bSoftCursor ) {
+    if( bSoftCursor && to_screen ) {
         WaitEngine();
         DIB_EndAccess( lpDriverPDevice, CURSOREXCLUDE );
     }
@@ -165,12 +207,14 @@ static void Direction( WORD dir )
         WR( R_DST_CNTL, now_dir = dir );
 }
 
-/* the registers for op_*, by the index into mixes[]; 7 at most */
+/* the registers for op_*, by the index into mixes[]; 8 at most */
 static void Prepare( WORD index )
 {
     DWORD   mix = (DWORD)mixes[index] << 16 | mixes[index];
 
     m1->busy = 1;
+    if( to_place != now_to )
+        WR( R_DST_OFF_PITCH, now_to = to_place );
     if( mix != now_mix )
         WR( R_DP_MIX, now_mix = mix );
     if( op_src != now_src ) {
@@ -192,8 +236,8 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
     BYTE    rop = (BYTE)(dwRop >> 16);
     WORD    dir = DST_FORWARD, index;
 
-    if( dx < 0 || dy < 0 || (int)w <= 0 || (int)h <= 0 || w > wScreenX - dx || h > wScreenY - dy ||
-        !OnScreen( lpDst ) )
+    if( dx < 0 || dy < 0 || (int)w <= 0 || (int)h <= 0 || !Target( lpDst ) ||
+        dx >= to_w || dy >= to_h || w > to_w - dx || h > to_h - dy )
         goto engine;
 
     if( rop >> 4 == (rop & 15) ) {                  /* no brush */
@@ -201,11 +245,11 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
         op_src = SRC_COLOR;
         op_colour[0] = now_color;
         if( (rop >> 2 & 3) != (rop & 3) ) {
-            if( lpSrc != lpDst || sx < 0 || sy < 0 || w > wScreenX - sx || h > wScreenY - sy )
+            if( !Source( lpSrc, sx, sy, w, h ) )
                 goto engine;
             op_src = SRC_SCREEN;
             /* overlapping: from the end that is not overwritten first */
-            if( dy > sy || (dy == sy && dx > sx) ) {
+            if( lpSrc == lpDst && (dy > sy || (dy == sy && dx > sx)) ) {
                 dir = DST_LAST_PEL;
                 dx += w - 1;
                 sx += w - 1;
@@ -220,12 +264,16 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
     } else
         goto engine;
 
+    if( op_src == SRC_SCREEN && lpSrc == lpDriverPDevice )
+        to_screen = TRUE;               /* the pointer must not get into the copy */
     Begin();
-    if( !Room( 12 ) )
+    if( !Room( 14 ) )
         return( FALSE );
     Prepare( index );
     Direction( dir );
     if( op_src == SRC_SCREEN ) {
+        if( from_place != now_from )
+            WR( R_SRC_OFF_PITCH, now_from = from_place );
         WR( R_SRC_Y_X, (DWORD)(WORD)sx << 16 | (WORD)sy );
         WR( R_SRC_HEIGHT1_WIDTH1, (DWORD)w << 16 | h );
     }
@@ -235,6 +283,7 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
     return( TRUE );
 
 engine:
+    WaitEngine();                       /* for bitmaps in video memory */
     return( DIB_BitBlt( lpDst, dx, dy, lpSrc, sx, sy, w, h, dwRop, lpBrush, lpMode ) );
 }
 
@@ -328,18 +377,21 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
         return( FALSE );
     if( style == OS_POLYLINE && !outline )
         return( FALSE );
+    /* one pixel high or wide: the DIB engine passes over some of them twice, which e.g. NOT shows */
+    if( style == OS_RECTANGLE && outline && (n < 2 || p[1].x - p[0].x < 2 || p[1].y - p[0].y < 2) )
+        return( FALSE );
     for( i = 0; i < n; i++ ) {
         if( p[i].x < -FAR_OFF || p[i].x > FAR_OFF || p[i].y < -FAR_OFF || p[i].y > FAR_OFF )
             return( FALSE );
         if( style == OS_POLYLINE && i && p[i].x != p[i - 1].x && p[i].y != p[i - 1].y )
             slanted = TRUE;
     }
-    if( !OnScreen( lpDev ) )
+    if( !Target( lpDev ) )
         return( FALSE );
 
     clip.left = clip.top = 0;
-    clip.right = wScreenX;
-    clip.bottom = wScreenY;
+    clip.right = to_w;
+    clip.bottom = to_h;
     if( lpClip ) {
         if( lpClip->left > 0 )
             clip.left = lpClip->left;
@@ -356,7 +408,7 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
     if( style == OS_POLYLINE ) {
         PlainColour( pen->dpPenColor );
         Begin();
-        if( !Room( 10 ) )
+        if( !Room( 11 ) )
             return( FALSE );
         if( slanted ) {
             WR( R_SC_LEFT_RIGHT, (DWORD)(clip.right - 1) << 16 | (WORD)clip.left );
@@ -445,8 +497,9 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
 WORD WINAPI __loadds Output( LPDIBENGINE lpDev, WORD style, WORD n, LPPOINT lpPoints, LPPPEN lpPen,
                              LPPBRUSH lpBrush, LPDRAWMODE lpMode, LPRECT lpClip )
 {
-    if( lpDev == lpDriverPDevice && lpPoints && lpMode &&
+    if( lpPoints && lpMode &&
         Figure( lpDev, style, (int)n, (PIXEL FAR *)lpPoints, lpPen, lpBrush, lpMode, lpClip ) )
         return( 1 );
+    WaitEngine();
     return( DIB_Output( lpDev, style, n, lpPoints, lpPen, lpBrush, lpMode, lpClip ) );
 }

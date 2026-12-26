@@ -65,18 +65,21 @@ void FAR WaitEngine( void )
 VOID WINAPI __loadds BeginAccess( LPPDEVICE dev, WORD left, WORD top, WORD right, WORD bottom, WORD flags )
 {
     WaitEngine();
-    DIB_BeginAccess( dev, left, top, right, bottom, flags );
+    if( dev == lpDriverPDevice )        /* no pointer to take off a bitmap */
+        DIB_BeginAccess( dev, left, top, right, bottom, flags );
 }
 
 VOID WINAPI __loadds EndAccess( LPPDEVICE dev, WORD flags )
 {
-    DIB_EndAccess( dev, flags );
+    if( dev == lpDriverPDevice )
+        DIB_EndAccess( dev, flags );
 }
 
 DWORD WINAPI __loadds ExtTextOut( LPDIBENGINE lpDestDev, WORD wDestXOrg, WORD wDestYOrg, LPRECT lpClipRect,
                                   LPSTR lpString, int wCount, LPFONTINFO lpFontInfo, LPDRAWMODE lpDrawMode,
                                   LPTEXTXFORM lpTextXForm, LPSHORT lpCharWidths, LPRECT lpOpaqueRect, WORD wOptions )
 {
+    WaitEngine();                       /* for a bitmap in video memory */
     return( DIB_ExtTextOut( lpDestDev, wDestXOrg, wDestYOrg, lpClipRect, lpString, wCount, lpFontInfo,
                             lpDrawMode, lpTextXForm, lpCharWidths, lpOpaqueRect, wOptions ) );
 }

@@ -11,18 +11,18 @@ C16   = wcc -q -wx -s -zu -zls -4 -zW -wcd=303 $(INC16)
 C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(V) -I$(V)/ddk -I$(V)/vmware -I$(WATCOM)/h/win -I$(WATCOM)/h
 CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
 
-DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer
-OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibthunk.obj $(B)/sswhook.obj
+DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer bitmaps
+OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
 all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1.inf
 
 $(B)/%.obj: drv/%.c m1info.h drv/m1drv.h | $(B)
 	$(C16) -fo=$@ $<
-$(B)/u4d.obj: drv/u4d.asm | $(B)
+$(B)/u4d.obj $(B)/dibwait.obj: $(B)/%.obj: drv/%.asm | $(B)
 	wasm -q -fo=$@ $<
-# without the jumps for what drv/accel.c has
-$(B)/dibthunk.asm: $(V)/dibthunk.asm | $(B)
-	sed '/^DIBFWD\s*\(BitBlt\|Output\)\s*$$/d' $< > $@
+# without the jumps for what drv/ has itself
+$(B)/dibthunk.asm: $(V)/dibthunk.asm Makefile | $(B)
+	sed -E '/^DIB(FWD|THK)\s+(BitBlt|Output|RealizeObject|DibBlt|Pixel|Strblt|ScanLR|FastBorder|DibToDevice|StretchBlt|StretchDIBits|BitmapBits)\b/d' $< > $@
 $(B)/dibthunk.obj: $(B)/dibthunk.asm
 	wasm -q -fo=$@ $<
 $(B)/%.obj: $(V)/%.asm | $(B)
