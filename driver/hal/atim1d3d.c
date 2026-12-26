@@ -68,6 +68,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define S3_MIN(f)       ((DWORD)(f) << 26)  /* 1: between two levels, 2: inside one */
 #define S3_TEX_ALPHA    (1u << 30)
 /* TEX_CNTL */
+#define TC_LOD_BIAS(n)  (n)             /* subtracted from the level, in sixteenths */
 #define TC_COMPOSITE    (1u << 8)
 #define TC_COMBINE(n)   ((DWORD)(n) << 9)   /* 0 blend, 1 modulate, 2 add after lighting */
 #define TC_C_MIN_LINEAR (1u << 11)
@@ -638,6 +639,7 @@ void leave_3d(void)
 static struct {
     DWORD how;
     DWORD xor, and, or;         /* the vertex colour's bits */
+    DWORD add_xor, add_and, add_or;     /* and those of the colour that is added */
     int ocolor, ospecular, ouv, ouv2;   /* offsets in the vertex; 0: it has none */
     int from;                   /* the first of a vertex's registers that is sent */
     BOOL nothing;               /* no pixel can be drawn */
@@ -711,24 +713,135 @@ static void argument(DWORD arg, DWORD factor, DWORD part)
         vs.xor |= part;
 }
 static void ones(DWORD part) { vs.or |= part; }
+static void add_it(void)        /* the colour as it is now, as the specular one */
+{
+    vs.add = 1;
+    vs.add_xor = vs.xor;
+    vs.add_and = vs.and;
+    vs.add_or = vs.or;
+}
 static void zeros(DWORD part) { vs.and &= ~part; vs.or &= ~part; }
 #define RGB_BITS 0x00FFFFFFu
 #define A_BITS   0xFF000000u
 
-/* The first texture: SCALE_3D_CNTL's bits and the vertex colour's masks. */
-static DWORD light(const CONTEXT3D *c, const SURF *t, BOOL alpha_matters)
+static BOOL two_textures(DWORD op)
 {
-    const DWORD *s = c->tss[0];
-    DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca, aa, r = S3_TEXTURE, aop = s[D3DTSS_ALPHAOP];
-    int col = kind(s[D3DTSS_COLOROP], s[D3DTSS_COLORARG1], s[D3DTSS_COLORARG2], &ca);
+    return op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA;
+}
+
+static SURF *texture(const CONTEXT3D *c, int stage)
+{
+    DWORD h = c->tss[stage][D3DTSS_TEXTUREMAP];
+    SURF *t = h ? find_surf(c->dd, c->pid, h) : NULL;
+    return t && t->chip && fvf >> 8 & 15 ? t : NULL;
+}
+
+/* What the two stages come to, for the colour or for the alpha. The chip has
+ * one operation of a texture and the vertex's colour, and one of the result
+ * with a second texture. */
+typedef struct {
+    int tex;                    /* the stage whose texture the first operation takes */
+    DWORD op, a1, a2;           /* that operation */
+    DWORD second;               /* the operation with stage 1's texture, or DISABLE */
+    BOOL off;                   /* it is not quite what the stages say */
+} STEPS;
+typedef struct { STEPS colour, alpha; SURF *t[2]; } PLANS;
+
+#define IS(arg, what) (((arg) & 15) == (what))
+
+static void plan_one(const CONTEXT3D *c, SURF *const t[2], int from, STEPS *p)
+{
+    const DWORD *s0 = c->tss[0] + from, *s1 = c->tss[1] + from;
+    DWORD op = s1[0], a1 = s1[1], a2 = s1[2], o0, o, not;
+    int k0;
+    BOOL t1, t2;
+
+    p->tex = 0;
+    p->op = s0[0];
+    p->a1 = s0[1];
+    p->a2 = s0[2];
+    p->second = D3DTOP_DISABLE;
+    p->off = FALSE;
+    if (c->tss[0][D3DTSS_COLOROP] == D3DTOP_DISABLE || c->tss[1][D3DTSS_COLOROP] == D3DTOP_DISABLE || op == D3DTOP_DISABLE)
+        return;
+    if (op == D3DTOP_SELECTARG2)
+        a1 = a2;
+    if (op == D3DTOP_SELECTARG1 || op == D3DTOP_SELECTARG2)
+        op = D3DTOP_SELECTARG1, a2 = a1;
+    t1 = IS(a1, D3DTA_TEXTURE);
+    t2 = IS(a2, D3DTA_TEXTURE);
+    if ((t1 || t2) && !t[1])
+        return;                         /* no texture there: as if the stage were not */
+    if (op == D3DTOP_SELECTARG1 && IS(a1, D3DTA_CURRENT)) {
+        p->off = (a1 & D3DTA_COMPLEMENT) != 0;
+        return;
+    }
+    k0 = kind(p->op, p->a1, p->a2, &o0);
+    if (!t[0] && k0 != VERTEX) {
+        k0 = VERTEX;
+        o0 = D3DTA_DIFFUSE;
+    }
+    o = t1 ? a2 : t2 ? a1 : IS(a1, D3DTA_CURRENT) ? a1 : a2;
+    not = o & D3DTA_COMPLEMENT;
+    if (op == D3DTOP_SELECTARG1 || (t1 && t2) || !IS(o, D3DTA_CURRENT)) {
+        p->off = op != D3DTOP_SELECTARG1 && t1 == t2;   /* of one thing, or of two colours */
+    } else if (t1 || t2) {
+        if (k0 != VERTEX) {
+            p->second = op;
+            p->off = not || (op != D3DTOP_MODULATE && op != D3DTOP_ADD && op != D3DTOP_BLENDTEXTUREALPHA) ||
+                     (k0 != TEXEL && k0 != PRODUCT && !(k0 == PRODUCT2 && op == D3DTOP_MODULATE)) ||
+                     (op == D3DTOP_BLENDTEXTUREALPHA && (k0 != TEXEL || !t1));
+            return;
+        }
+        o = o0 ^ not;                   /* the first stage is a colour: put it here */
+        if (t1)
+            a2 = o;
+        else
+            a1 = o;
+    } else {                            /* the first stage's result and a colour */
+        if (k0 != TEXEL || not || IS(a1, D3DTA_CURRENT) == IS(a2, D3DTA_CURRENT) || op == D3DTOP_BLENDTEXTUREALPHA) {
+            p->off = TRUE;
+            return;
+        }
+        p->op = op;
+        p->a1 = D3DTA_TEXTURE;
+        p->a2 = IS(a1, D3DTA_CURRENT) ? a2 : a1;
+        return;
+    }
+    p->tex = 1;
+    p->op = op;
+    p->a1 = a1;
+    p->a2 = a2;
+}
+
+static void plan(const CONTEXT3D *c, PLANS *p)
+{
+    DWORD o;
+    int k;
+    p->t[0] = texture(c, 0);
+    p->t[1] = texture(c, 1);
+    plan_one(c, p->t, D3DTSS_COLOROP, &p->colour);
+    plan_one(c, p->t, D3DTSS_ALPHAOP, &p->alpha);
+    if (p->colour.second != D3DTOP_DISABLE && !two_textures(p->colour.second))
+        p->colour.second = D3DTOP_DISABLE;
+    k = kind(p->colour.op, p->colour.a1, p->colour.a2, &o);
+    if (k == VERTEX && p->colour.second == D3DTOP_DISABLE)
+        p->colour.tex = p->alpha.tex;   /* only the alpha takes one */
+}
+
+/* The first texture: SCALE_3D_CNTL's bits and the vertex colour's masks. */
+static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha_matters)
+{
+    DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca, aa, r = S3_TEXTURE, aop = p->alpha.op;
+    int col = kind(p->colour.op, p->colour.a1, p->colour.a2, &ca);
     int al;
 
     if (aop == ALPHA_OLD) {
         al = t && t->alpha ? TEXEL : VERTEX;
         aa = D3DTA_DIFFUSE;
     } else
-        al = kind(aop, s[D3DTSS_ALPHAARG1], s[D3DTSS_ALPHAARG2], &aa);
-    if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE)
+        al = kind(aop, p->alpha.a1, p->alpha.a2, &aa);
+    if (p->colour.op == D3DTOP_DISABLE)
         t = NULL;
     argument(ca, factor, RGB_BITS);
     argument(aa, factor, A_BITS);
@@ -760,11 +873,11 @@ static DWORD light(const CONTEXT3D *c, const SURF *t, BOOL alpha_matters)
     case VERTEX:
         if (al == VERTEX)
             return S3_SHADE;
-        vs.add = 1;             /* black texels, and the colour as the specular one */
+        add_it();               /* to black texels */
         zeros(RGB_BITS);
         return r | S3_MODULATE;
     case SUM:
-        vs.add = 1;
+        add_it();
         ones(RGB_BITS);
         return r | S3_MODULATE;
     case DECAL:
@@ -773,18 +886,6 @@ static DWORD light(const CONTEXT3D *c, const SURF *t, BOOL alpha_matters)
         vs.twice = 1;
     }
     return r | S3_MODULATE;
-}
-
-static BOOL two_textures(DWORD op)
-{
-    return op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA;
-}
-
-static SURF *texture(const CONTEXT3D *c, int stage)
-{
-    DWORD h = c->tss[stage][D3DTSS_TEXTUREMAP];
-    SURF *t = h ? find_surf(c->dd, c->pid, h) : NULL;
-    return t && t->chip ? t : NULL;
 }
 
 /* the addresses and sizes of the first texture's levels, down to that of
@@ -810,9 +911,9 @@ static DWORD levels(const DWORD *s, const SURF *t, DWORD low, DWORD size)
 }
 
 /* the registers of a texture, or two */
-static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
+static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
 {
-    const DWORD *s = c->tss[0], *s2 = c->tss[1];
+    const DWORD *s = c->tss[stage], *s2 = c->tss[1];
     DWORD cntl = 0, low, size = 0;
 
     *widths |= (DWORD)t->chip << 28;
@@ -820,6 +921,11 @@ static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *
         cntl |= TC_AGP;
     if (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
         *r3 |= S3_MAG_LINEAR;
+    /* The chip takes the next level as soon as the texture is any smaller,
+     * Direct3D the nearest one. */
+    if (s[D3DTSS_MIPFILTER] == D3DTFP_POINT &&
+        (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR) == (s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR))
+        cntl |= TC_LOD_BIAS(6);
     low = (DWORD)(t->size - (t->levels - 1));
     if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP)
         cntl |= TC_CLAMP_S;
@@ -1002,17 +1108,15 @@ static DWORD lay_out(SURF *n, const SURF *t, int half, DWORD bytes)
 
 /* before the registers are set: the copy of the second texture that has
  * small levels, when the first one has them and the second has not */
-static void make_chain(const CONTEXT3D *c)
+static void make_chain(const CONTEXT3D *c, const PLANS *p)
 {
     ALIGNMENT a = { 8, 8, { 0, 0 } };
-    DWORD op = c->tss[1][D3DTSS_COLOROP], bytes, lin = 0;
-    SURF *t, *t2, *n;
+    DWORD bytes, lin = 0;
+    SURF *t = p->t[0], *t2 = p->t[1], *n;
     int i;
 
-    if (!two_textures(op) || c->tss[0][D3DTSS_MIPFILTER] <= D3DTFP_NONE)
+    if (p->colour.second == D3DTOP_DISABLE || c->tss[0][D3DTSS_MIPFILTER] <= D3DTFP_NONE)
         return;
-    t = texture(c, 0);
-    t2 = texture(c, 1);
     if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || t2->chip == 7)
         return;
     i = find_chain(t2);
@@ -1156,8 +1260,11 @@ static BOOL prepare(CONTEXT3D *c)
     DWORD widths, r3, zc = 0, at, cntl = 0;
     BOOL blend, fog, atest;
     SURF *t, *t2 = NULL;
+    PLANS p;
+    int first;
 
-    make_chain(c);
+    plan(c, &p);
+    make_chain(c, &p);
     if (!in_3d) {
         in_3d = 1;
         known = 0;
@@ -1200,17 +1307,16 @@ static BOOL prepare(CONTEXT3D *c)
     vs.specular = rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular;
     vs.fogged = fog && blend;           /* the chip fogs or blends */
 
-    t = texture(c, 0);
-    if (t && !(fvf >> 8 & 15))
-        t = NULL;
-    r3 = light(c, t, blend || atest);
+    first = p.colour.tex;
+    t = p.t[first];
+    r3 = light(c, &p, t, blend || atest);
     if (r3 & S3_TEXTURE && !(r3 & (S3_SHADE & ~S3_TEXTURE))) {
-        DWORD op = c->tss[1][D3DTSS_COLOROP];
-        DWORD n = c->tss[0][D3DTSS_TEXCOORDINDEX] & 0xFFFF, n2 = c->tss[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+        DWORD op = p.colour.second;
+        DWORD n = c->tss[first][D3DTSS_TEXCOORDINDEX] & 0xFFFF, n2 = c->tss[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
         vs.how |= V_TEXTURE;
         vs.ouv = uv_offset((int)n);
-        if (two_textures(op))
-            t2 = texture(c, 1);
+        if (op != D3DTOP_DISABLE)
+            t2 = p.t[1];
         if (t2 && t->levels > 1 && c->tss[0][D3DTSS_MIPFILTER] > D3DTFP_NONE) {
             int i = find_chain(t2);
             if (i >= 0 && !chains[i].old)
@@ -1232,8 +1338,8 @@ static BOOL prepare(CONTEXT3D *c)
             if (op == D3DTOP_ADD && (r3 & S3_LIGHT) == S3_REPLACE)
                 ones(RGB_BITS);         /* this one always takes the vertex's colour */
         }
-        cntl = textures(c, t, t2, &r3, &widths);
-        if (!t2 && !rs[D3DRENDERSTATE_COLORKEYENABLE])
+        cntl = textures(c, first, t, t2, &r3, &widths);
+        if (!t2 && !first && !rs[D3DRENDERSTATE_COLORKEYENABLE])
             bound = t;
     } else
         set(KEY, 0);
@@ -1257,6 +1363,8 @@ static BOOL prepare(CONTEXT3D *c)
     if (!vs.ocolor) {                   /* white; the masks have it, whatever is read */
         vs.or |= ~vs.xor & vs.and;
         vs.and = vs.xor = 0;
+        vs.add_or |= ~vs.add_xor & vs.add_and;
+        vs.add_and = vs.add_xor = 0;
         vs.ocolor = 12;
         vs.white = 1;
     }
@@ -1328,11 +1436,11 @@ static DWORD colours(const BYTE *v, DWORD *specular)
     DWORD s = vs.ospecular ? *(const DWORD *)(v + vs.ospecular) : A_BITS;
     DWORD f = s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
 
-    if (vs.twice)
-        d = (d & A_BITS) | add_rgb(d, d);
     c = ((d ^ vs.xor) & vs.and) | vs.or;
+    if (vs.twice)
+        c = (c & A_BITS) | add_rgb(c, c);
     if (vs.add)
-        sum = add_rgb(sum, d);
+        sum = add_rgb(sum, ((d ^ vs.add_xor) & vs.add_and) | vs.add_or);
     if (vs.fogged) {
         c = (c & A_BITS) | mul_rgb(c, f);
         if (sum)
@@ -2400,22 +2508,77 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
     return r;
 }
 
+/* the chip does this as the stages say, not only something like it */
+static BOOL not_texture(const STEPS *s) /* 1 - texel */
+{
+    return (s->op != D3DTOP_SELECTARG2 && IS(s->a1, D3DTA_TEXTURE) && s->a1 & D3DTA_COMPLEMENT) ||
+           (s->op != D3DTOP_SELECTARG1 && IS(s->a2, D3DTA_TEXTURE) && s->a2 & D3DTA_COMPLEMENT);
+}
+
+static BOOL exact_colour(const PLANS *p)
+{
+    const STEPS *s = &p->colour;
+    DWORD o;
+    int k = kind(s->op, s->a1, s->a2, &o);
+    if (s->off)
+        return FALSE;
+    if (k == VERTEX)                    /* of two colours only one is taken */
+        return s->op <= D3DTOP_SELECTARG2 || !p->t[s->tex];
+    return !not_texture(s) && (k == TEXEL || !IS(o, D3DTA_SPECULAR)) && (k != PRODUCT || s->op == D3DTOP_MODULATE);
+}
+
+static BOOL exact_alpha(const PLANS *p)
+{
+    const SURF *t = p->t[p->colour.tex], *t2 = p->t[1];
+    const STEPS *s = &p->alpha;
+    DWORD o, second = p->colour.second;
+    int k, col = kind(p->colour.op, p->colour.a1, p->colour.a2, &o);
+
+    if (s->op == ALPHA_OLD || !t)
+        return TRUE;
+    k = kind(s->op, s->a1, s->a2, &o);
+    if (s->off || k > PRODUCT || (k == PRODUCT && s->op != D3DTOP_MODULATE) || (k == VERTEX && s->op > D3DTOP_SELECTARG2) ||
+        (k != TEXEL && IS(o, D3DTA_SPECULAR)) || not_texture(s))
+        return FALSE;
+    if (k != VERTEX && (s->tex != p->colour.tex || col == DECAL))
+        return FALSE;
+    if (s->second != D3DTOP_DISABLE)    /* it multiplies both alphas with the colours */
+        return s->second == D3DTOP_MODULATE && second == D3DTOP_MODULATE && t->alpha;
+    if (second == D3DTOP_DISABLE || k == VERTEX || !t->alpha)
+        return TRUE;
+    return second == D3DTOP_ADD ? k == TEXEL : !t2->alpha;
+}
+
 static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATEDATA d)
 {
     CONTEXT3D *c = find_context(d->dwhContext);
     const DWORD ops = 1u << D3DTOP_DISABLE | 1u << D3DTOP_SELECTARG1 | 1u << D3DTOP_SELECTARG2 | 1u << D3DTOP_MODULATE |
                       1u << D3DTOP_MODULATE2X | 1u << D3DTOP_ADD | 1u << D3DTOP_BLENDTEXTUREALPHA;
+    DWORD had = fvf;
+    PLANS p;
+
     d->ddrval = DD_OK;
     d->dwNumPasses = 1;
-    for (int s = 0; c && s < 2; s++) {
+    if (!c)
+        return HANDLED;
+    for (int s = 0; s < 2; s++) {
         DWORD op = c->tss[s][D3DTSS_COLOROP];
         if (op == D3DTOP_DISABLE)
             break;
-        if (op > 31 || !(ops >> op & 1)) {
+        if (op > 31 || !(ops >> op & 1))
             d->ddrval = D3DERR_UNSUPPORTEDCOLOROPERATION;
-            d->dwNumPasses = 0;
-        }
     }
+    fvf = 1u << 8;                      /* the vertices will have what the stages take */
+    plan(c, &p);
+    fvf = had;
+    if (c->tss[0][D3DTSS_COLOROP] != D3DTOP_DISABLE) {
+        if (!exact_colour(&p))
+            d->ddrval = D3DERR_UNSUPPORTEDCOLOROPERATION;
+        else if ((c->rs[D3DRENDERSTATE_ALPHABLENDENABLE] || c->rs[D3DRENDERSTATE_ALPHATESTENABLE]) && !exact_alpha(&p))
+            d->ddrval = D3DERR_UNSUPPORTEDALPHAOPERATION;
+    }
+    if (d->ddrval != DD_OK)
+        d->dwNumPasses = 0;
     return HANDLED;
 }
 
@@ -2548,6 +2711,10 @@ void d3d_init(M1CB32 *cb)
     global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
                             D3DDD_DEVICEZBUFFERBITDEPTH;
     global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
+    /* DDRAW of Windows 98 SE hands these on as they are, and 3DMark 99 computes
+     * more when they are 0 */
+    global.hwCaps.dtcTransformCaps.dwSize = sizeof(D3DTRANSFORMCAPS);
+    global.hwCaps.dlcLightingCaps.dwSize = sizeof(D3DLIGHTINGCAPS);
     global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
                               D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX | D3DDEVCAPS_DRAWPRIMITIVES2 |
                               D3DDEVCAPS_DRAWPRIMITIVES2EX | D3DDEVCAPS_HWRASTERIZATION |
