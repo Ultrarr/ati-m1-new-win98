@@ -16,7 +16,14 @@
 #include "minidrv.h"
 #include "m1drv.h"
 
-#define BRUSH_BITS  78                  /* DIB_Brush8, 16 and 32: the pixels */
+/* DIB_Brush8, 16 and 32. Microsoft's DIB engine differs from its header: it
+ * sets one more flag, calls 5-6-5 brushes 20 bits deep, and leaves the pixels
+ * of one from a monochrome bitmap out. */
+#define BRUSH_BITS  78                  /* the pixels */
+#define BRUSH_MONO  14                  /* 8 lines of a dword */
+#define MS_BRUSH    0x80
+#define MS_565      20
+#define DeepAs( b ) ((b)[1] == (BYTE)wBpp || ((b)[1] == MS_565 && wBpp == 16))
 #define SC_ALL_X    (4095ul << 16)       /* both are signed: the largest */
 #define SC_ALL_Y    (16383ul << 16)
 #define TRANSPARENT_BK 1                /* DRAWMODE.bkMode */
@@ -134,12 +141,36 @@ static void PlainColour( DWORD v )
     op_colour[0] = wBpp == 8 ? v & 0xFF : wBpp == 16 ? v & 0xFFFF : v;
 }
 
+/* A brush from a monochrome bitmap: the text colour where a bit is clear, the
+ * background colour where it is set, from the left. */
+static BOOL Mono( BYTE FAR *line, LPDRAWMODE lpMode )
+{
+    WORD    y, x;
+    BYTE    bits, v;
+
+    if( !lpMode )
+        return( FALSE );
+    for( y = 0; y < 8; y++, line += 4 ) {
+        v = *line;
+        bits = 0;
+        for( x = 0; x < 8; x++, v >>= 1 )
+            bits = bits << 1 | v & 1;
+        ((BYTE *)op_pat)[y] = bits;
+    }
+    PlainColour( lpMode->TextColor );
+    op_colour[1] = lpMode->bkColor;
+    if( wBpp < 32 )
+        op_colour[1] &= wBpp == 8 ? 0xFFul : 0xFFFFul;
+    op_src = SRC_PATTERN;
+    return( TRUE );
+}
+
 /* The next operation is with this brush. FALSE: not by the engine. */
 static BOOL TakeBrush( BYTE FAR *lpBrush, LPDRAWMODE lpMode )
 {
     WORD    style = *(WORD FAR *)(lpBrush + 2);
 
-    if( lpBrush[1] != (BYTE)wBpp || style == BS_HOLLOW ||
+    if( !DeepAs( lpBrush ) || style == BS_HOLLOW ||
         (style == BS_HATCHED && lpMode && lpMode->bkMode == TRANSPARENT_BK) )
         return( FALSE );
     if( lpBrush[0] & COLORSOLID ) {
@@ -147,6 +178,8 @@ static BOOL TakeBrush( BYTE FAR *lpBrush, LPDRAWMODE lpMode )
         return( TRUE );
     }
     op_src = SRC_PATTERN;
+    if( lpBrush[0] & MS_BRUSH && lpBrush[0] & PATTERNMONO )
+        return( Mono( lpBrush + BRUSH_MONO, lpMode ) );
     return( TwoColours( lpBrush + BRUSH_BITS ) );
 }
 
@@ -259,7 +292,7 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
 
     /* what Windows draws most: one plain fill of the screen after another */
     if( filling && rop == 0xF0 && lpBrush && lpDst == lpDriverPDevice && m1->owner == OWNER_GDI && lpBrush[0] & COLORSOLID &&
-        lpBrush[1] == (BYTE)wBpp && *(WORD FAR *)(lpBrush + 2) != BS_HOLLOW && wEnabled && !(lpDst->deFlags & BUSY) &&
+        DeepAs( lpBrush ) && *(WORD FAR *)(lpBrush + 2) != BS_HOLLOW && wEnabled && !(lpDst->deFlags & BUSY) &&
         !bSoftCursor && dx >= 0 && dy >= 0 && (int)w > 0 && (int)h > 0 && dx < wScreenX && dy < wScreenY &&
         w <= wScreenX - dx && h <= wScreenY - dy && ROOM( 3 ) ) {
         m1->busy = 1;
