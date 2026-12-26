@@ -4,6 +4,7 @@
 
 - План: [docs/PLAN.md](docs/PLAN.md)
 - Драйвер, сборка и проверки: [docs/DRIVER.md](docs/DRIVER.md)
+- Возможности чипа, DirectX 8.1 и OpenGL: [docs/CHIP.md](docs/CHIP.md)
 - Замеры и сравнение со штатным драйвером: [docs/BENCH.md](docs/BENCH.md)
 - Что проверить на ноутбуке: [docs/LAPTOP.md](docs/LAPTOP.md)
 - CI: [docs/CI.md](docs/CI.md)
