@@ -4,3 +4,4 @@
 *.map
 __pycache__/
 /stand/agent/w98agent.exe
+bench/D3BENCH.EXE
