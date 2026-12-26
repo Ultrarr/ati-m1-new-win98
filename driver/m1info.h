@@ -4,7 +4,7 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   1
+#define M1_VERSION   2
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
@@ -23,6 +23,8 @@ typedef struct {
     DWORD CanCreateSurface, CreateSurface, DestroySurface;
     DWORD Lock, Unlock, Blt, GetBltStatus, Flip, GetFlipStatus;
     DWORD WaitForVerticalBlank, FlipToGDISurface, SetExclusiveMode;
+    DWORD GetDriverInfo;
+    DWORD d3d_global, d3d_callbacks;    /* D3DHAL_GLOBALDRIVERDATA, D3DHAL_CALLBACKS */
 } M1CB32;
 
 typedef struct {
@@ -44,6 +46,12 @@ typedef struct {
 
 /* Registers, offsets from regs_lin. Names and values as in the MIT-licensed
  * drivers of DRM and X.org. */
+#define R_VERTEX(n)          (0x240 + (n) * 0x20)    /* S T W SPEC Z ARGB X_Y */
+#define R_VERTEX2_1          0x328      /* S T W of the second texture */
+#define R_VERTEX2_2          0x334
+#define R_VERTEX2_3          0x2A0
+#define R_ONE_OVER_AREA_UC   0x300      /* starts the triangle */
+#define R_SETUP_CNTL         0x304
 #define R_CRTC_OFF_PITCH     0x414
 #define R_CRTC_INT_CNTL      0x418
 #define   CRTC_VBLANK        0x00000001ul
@@ -58,10 +66,14 @@ typedef struct {
 #define R_DST_Y_X            0x50C
 #define R_DST_HEIGHT_WIDTH   0x518
 #define R_DST_CNTL           0x530
+#define R_Z_OFF_PITCH        0x548
+#define R_Z_CNTL             0x54C
+#define R_ALPHA_TST_CNTL     0x550
 #define R_SRC_OFF_PITCH      0x580
 #define R_SRC_Y_X            0x58C
 #define R_SRC_HEIGHT1_WIDTH1 0x598
 #define R_SRC_CNTL           0x5B4
+#define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
 #define R_SCALE_3D_CNTL      0x5FC
 #define R_PAT_CNTL           0x688
 #define R_SC_LEFT_RIGHT      0x6A8
@@ -77,5 +89,8 @@ typedef struct {
 #define R_FIFO_STAT          0x710
 #define R_CONTEXT_MASK       0x720
 #define R_GUI_STAT           0x738
+#define R_TEX_SIZE_PITCH     0x770
+#define R_TEX_CNTL           0x774
+#define R_SECONDARY_TEX_OFF  0x778
 
 #endif

@@ -44,8 +44,8 @@ $(B)/atim1.vxd: $(B)/atim1vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim1vxd.lnk
 	cd $(B) && wlink op quiet @../vxd/atim1vxd.lnk
 	$(B)/fixlink -vxd32 $@
 
-$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1dd.def m1info.h $(B)/fixlink
-	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim1dd.c hal/atim1dd.def -lkernel32 -lgcc \
+$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1d3d.c hal/m1hal.h hal/atim1dd.def m1info.h $(B)/fixlink
+	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim1dd.c hal/atim1d3d.c hal/atim1dd.def -lkernel32 -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
 	$(B)/fixlink -shared $@
 

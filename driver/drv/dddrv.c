@@ -122,8 +122,8 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.vmiData.lDisplayPitch   = m1->pitch;
     h->info.vmiData.dwOffscreenAlign = 8 * bytes;   /* the engine's pitch unit is 8 pixels */
     h->info.vmiData.dwOverlayAlign   = 8 * bytes;
-    h->info.vmiData.dwTextureAlign   = 8 * bytes;
-    h->info.vmiData.dwZBufferAlign   = 8 * bytes;
+    h->info.vmiData.dwTextureAlign   = 8;
+    h->info.vmiData.dwZBufferAlign   = 16;          /* 16 bits a pixel at any screen depth */
     h->info.vmiData.dwNumHeaps      = 1;
     h->info.vmiData.pvmList         = &h->heap;
     h->heap.dwFlags = VIDMEM_ISLINEAR;
@@ -135,6 +135,19 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
+
+    if( cb->d3d_global ) {
+        h->info.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_BLTDEPTHFILL;
+        h->info.ddCaps.dwCaps2        |= 0x1000;              /* wider than the screen */
+        h->info.ddCaps.dwZBufferBitDepths = DDBD_16;
+        h->info.ddCaps.ddsCaps.dwCaps |= DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_MIPMAP;
+        *(DWORD FAR *)&h->info.lpD3DGlobalDriverData = cb->d3d_global;
+        *(DWORD FAR *)&h->info.lpD3DHALCallbacks     = cb->d3d_callbacks;
+    }
+    if( cb->GetDriverInfo ) {
+        *(DWORD FAR *)&h->info.GetDriverInfo = cb->GetDriverInfo;
+        h->info.dwFlags |= DDHALINFO_GETDRIVERINFOSET;
+    }
 
     h->dd.dwSize   = sizeof( h->dd );
     h->surf.dwSize = sizeof( h->surf );
