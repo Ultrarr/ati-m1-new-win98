@@ -124,6 +124,8 @@ typedef struct {
 #define R_SCALE_3D_CNTL      0x5FC
 #define   SCALE_NEAREST      0x00000141ul   /* scale by repeating pixels, whole colours */
 #define R_SCALE_HACC         0x7C8
+#define R_HOST_CNTL          0x640
+#define   HOST_BYTE_ALIGN    0x00000001ul
 #define R_BM_GUI_TABLE_CMD   0x64C
 #define R_PAT_REG0           0x680
 #define R_PAT_REG1           0x684

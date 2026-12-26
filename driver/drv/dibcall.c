@@ -74,12 +74,3 @@ VOID WINAPI __loadds EndAccess( LPPDEVICE dev, WORD flags )
     if( dev == lpDriverPDevice )
         DIB_EndAccess( dev, flags );
 }
-
-DWORD WINAPI __loadds ExtTextOut( LPDIBENGINE lpDestDev, WORD wDestXOrg, WORD wDestYOrg, LPRECT lpClipRect,
-                                  LPSTR lpString, int wCount, LPFONTINFO lpFontInfo, LPDRAWMODE lpDrawMode,
-                                  LPTEXTXFORM lpTextXForm, LPSHORT lpCharWidths, LPRECT lpOpaqueRect, WORD wOptions )
-{
-    WaitEngine();                       /* for a bitmap in video memory */
-    return( DIB_ExtTextOut( lpDestDev, wDestXOrg, wDestYOrg, lpClipRect, lpString, wCount, lpFontInfo,
-                            lpDrawMode, lpTextXForm, lpCharWidths, lpOpaqueRect, wOptions ) );
-}
