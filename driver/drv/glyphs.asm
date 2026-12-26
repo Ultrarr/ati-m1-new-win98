@@ -1,9 +1,12 @@
 ;; Text for ExtTextOut in accel.c: each glyph is a rectangle the drawing
 ;; engine expands from one bit a pixel, taken from the font as it is.
+;; A string is some 40 of them, so this counts cycles of a Pentium: the job is
+;; on the stack and DS is the font, which need no segment prefix, and the
+;; glyph's four bytes are read as two words.
 ;; SPDX-License-Identifier: MIT
 .386
 
-;; offsets of the registers (m1info.h)
+;; offsets of the registers (m1info.h), from ES:0
 R_DST_Y_X		equ	50Ch
 R_DST_HEIGHT_WIDTH	equ	518h
 R_HOST_DATA0		equ	600h
@@ -11,40 +14,38 @@ R_SC_LEFT_RIGHT		equ	6A8h
 R_SC_TOP_BOTTOM		equ	6B4h
 R_GUI_STAT		equ	738h
 
-_DATA	segment public use16 'DATA'
-;; TEXTJOB in accel.c
-public	_text_job
-_text_job	label	word
-string	dd	?		; characters, bytes or words
-widths	dd	?		; their advances, or NULL: those of the font
-font	dw	?		; its selector
-glyphs	dw	?		; the offset of the glyphs' offsets
-advance	dw	?		; and of the advances
-number	dw	?		; of glyphs
-limit	dw	?		; the last byte of the font's segment
-wide	dw	?		; the characters are words
-count	dw	?
-x	dw	?
-y	dw	?		; of the base line
-left	dw	?		; what may be drawn on
-top	dw	?
-right	dw	?
-bottom	dw	?
-fifo	dw	?		; free entries, at least
-regs	dd	?
-clipped	dw	?		; the scissors are set to it
-_DATA	ends
-DGROUP	group	_DATA
+;; TEXTJOB in accel.c, from SS:BP
+string	equ	dword ptr [bp]		; characters, bytes or words
+widths	equ	dword ptr [bp + 4]	; their advances, or NULL: those of the font
+font	equ	word ptr [bp + 8]	; its selector
+glyphs	equ	word ptr [bp + 10]	; the offset of the glyphs' offsets
+advance	equ	word ptr [bp + 12]	; and of the advances
+number	equ	word ptr [bp + 14]	; of glyphs
+limit	equ	word ptr [bp + 16]	; the last byte of the font's segment
+wide	equ	word ptr [bp + 18]	; the characters are words
+count	equ	word ptr [bp + 20]
+x	equ	word ptr [bp + 22]	; 128 less
+y	equ	word ptr [bp + 24]	; 128 more, of the base line
+left	equ	word ptr [bp + 26]	; what may be drawn on
+top	equ	word ptr [bp + 28]
+right	equ	word ptr [bp + 30]
+bottom	equ	word ptr [bp + 32]
+fifo	equ	word ptr [bp + 34]	; free entries, at least
+regs	equ	word ptr [bp + 36]	; their selector
+clipped	equ	word ptr [bp + 38]	; the scissors are set to it
+near_end equ	word ptr [bp + 40]	; a glyph that starts after this may end with the segment
+
+SMALL_ONE equ	32			; dwords of a glyph that needs no more care
 
 _TEXT	segment	public use16 'CODE'
-assume	cs:_TEXT, ds:DGROUP, es:nothing
+assume	cs:_TEXT, ds:nothing, es:nothing, ss:nothing
 
 ;; dx registers more, at most 32 (the caller has taken them from fifo already)
 Room	proc near
 	push	eax
 	push	ecx
 	mov	ecx, 2000000
-ask:	mov	ax, fs:[bp + R_GUI_STAT + 2]
+ask:	mov	ax, es:[R_GUI_STAT + 2]
 	and	ax, 3FFh
 	sub	ax, dx
 	jge	there
@@ -57,142 +58,158 @@ there:	mov	fifo, ax
 	ret
 Room	endp
 
-;; void DrawGlyphs(void)
-public	_DrawGlyphs
-_DrawGlyphs proc near
-	push	bp
-	push	ebx
-	push	esi
-	push	edi
-	push	es
-	push	fs
-	push	gs
-	mov	es, font
-	lgs	si, string
-	lfs	bp, regs
-
-next:	cmp	wide, 0
-	je	narrow
+;; The loop. WORDS: the characters are words; GIVEN: the advances are the
+;; program's. These two do not change within a string.
+EACH_GLYPH macro WORDS, GIVEN
+local	next, draw, rows, ready, bits, done, broad, full, unknown, edge, edge2, large, one
+next:
+if WORDS
 	mov	bx, gs:[si]
 	add	si, 2
-	jmp	short index
-narrow:	movzx	bx, byte ptr gs:[si]
-	inc	si
-index:	cmp	bx, number
+	mov	di, glyphs
+	cmp	bx, number
 	jae	unknown
+else
+	xor	bx, bx
+	mov	di, glyphs
+	mov	bl, gs:[si]
+	inc	si
+endif
 	add	bx, bx
 	mov	ax, x
-	cmp	word ptr widths + 2, 0
-	jne	given
-	mov	di, advance
-	mov	cx, es:[bx + di]
-moved:	mov	di, glyphs
+	mov	di, [bx + di]		; where it is
+if GIVEN
+	push	ds
+	lds	bx, widths
+	mov	cx, [bx]
+	add	bx, 2
+	pop	ds
+	mov	word ptr widths, bx
+else
+	add	bx, advance
+	mov	cx, [bx]
+endif
 	add	cx, ax
-	mov	di, es:[bx + di]
+	xor	bx, bx
 	mov	x, cx
 	test	di, di
 	jz	done
-
-	;; left (from the pen), top (above the base line), width and height, a byte each
-	movsx	cx, byte ptr es:[di]
-	movsx	bx, byte ptr es:[di + 1]
-	add	ax, cx
+	mov	dx, [di]		; left (from the pen), top (above the base line), signed
+	mov	cx, [di + 2]		; width, height
+	xor	dx, 8080h
+	mov	bl, dl
+	add	bx, ax			; the left edge
+	xor	ax, ax
+	mov	al, dh
 	mov	dx, y
-	sub	dx, bx
-	movzx	cx, byte ptr es:[di + 2]
-	movzx	bx, byte ptr es:[di + 3]
-	test	cx, cx
+	sub	dx, ax			; the top
+	mov	al, cl			; the width
+	mov	cl, ch
+	xor	ch, ch			; the height
+	test	ax, ax
 	jz	done
-	test	bx, bx
-	jz	done
-	cmp	ax, left
+	cmp	bx, left
 	jl	edge
 	cmp	dx, top
 	jl	edge
-	add	cx, ax
-	add	bx, dx
-	cmp	cx, right
+	add	ax, bx
+	add	cx, dx
+	cmp	ax, right
 	jg	edge2
-	cmp	bx, bottom
+	cmp	cx, bottom
 	jg	edge2
-	sub	cx, ax
-	sub	bx, dx
+	sub	ax, bx
+	sub	cx, dx
 
-draw:	shl	eax, 16
-	mov	ax, dx
+draw:	shl	ebx, 16
+	mov	bx, dx
 	mov	dx, cx			; dwords of bits: every row begins a byte
-	add	dx, 7
-	shr	dx, 3
-	cmp	dx, 1
-	je	byte1
-	imul	dx, bx
-	jmp	short rows
-byte1:	mov	dx, bx
-rows:	add	dx, 3
+	cmp	ax, 8
+	ja	broad
+rows:	shl	eax, 16
+	add	dx, 3
+	mov	ax, cx
 	shr	dx, 2
-	add	di, 4
-	shl	ecx, 16
-	mov	cx, bx
-	cmp	dx, 30
-	ja	large
-	mov	bx, dx			; does it end before the segment?
-	shl	bx, 2
-	add	bx, di
-	jc	large
-	dec	bx
-	cmp	bx, limit
+	jz	done
+	cmp	di, near_end
 	ja	large
 	add	dx, 2
 	sub	fifo, dx
 	jl	full
-ready:	mov	fs:[bp + R_DST_Y_X], eax
-	sub	dx, 2
-	mov	fs:[bp + R_DST_HEIGHT_WIDTH], ecx
-bits:	mov	eax, es:[di]
+ready:	mov	es:[R_DST_Y_X], ebx
+	sub	dx, 3
+	mov	es:[R_DST_HEIGHT_WIDTH], eax
+	mov	eax, [di + 4]
+	jz	one			; most have one to three
+	dec	dx
+	mov	es:[R_HOST_DATA0], eax
+	mov	eax, [di + 8]
+	jz	one
+	dec	dx
+	mov	es:[R_HOST_DATA0], eax
+	mov	eax, [di + 12]
+	jz	one
+bits:	mov	es:[R_HOST_DATA0], eax
+	mov	eax, [di + 16]
 	add	di, 4
 	dec	dx
-	mov	fs:[bp + R_HOST_DATA0], eax
 	jnz	bits
+one:	mov	es:[R_HOST_DATA0], eax
 done:	dec	count
 	jnz	next
-	jmp	leave0
+	jmp	finish
+
+broad:	mov	dx, ax
+	add	dx, 7
+	shr	dx, 3
+	imul	dx, cx
+	cmp	dx, SMALL_ONE * 4
+	jbe	rows
+	add	dx, 3
+	shl	eax, 16
+	shr	dx, 2
+	mov	ax, cx
+	jmp	large
 
 full:	call	Room
 	jmp	ready
 
-given:	push	es			; the program's advances
-	les	di, widths
-	mov	cx, es:[di]
-	add	di, 2
-	mov	word ptr widths, di
-	pop	es
-	jmp	moved
+if WORDS
 unknown:				; not in this font
-	cmp	word ptr widths + 2, 0
-	je	done
-	push	es
-	les	di, widths
-	mov	cx, es:[di]
-	add	di, 2
-	mov	word ptr widths, di
-	pop	es
+if GIVEN
+	push	ds
+	lds	bx, widths
+	mov	cx, [bx]
+	add	bx, 2
+	pop	ds
+	mov	word ptr widths, bx
 	add	x, cx
+endif
 	jmp	done
+endif
 
-edge:	add	cx, ax
-	add	bx, dx
-edge2:	cmp	cx, left		; nothing of it is seen
+edge:	add	ax, bx
+	add	cx, dx
+edge2:	cmp	ax, left		; nothing of it is seen
 	jle	done
-	cmp	bx, top
+	cmp	cx, top
 	jle	done
-	cmp	ax, right
+	cmp	bx, right
 	jge	done
 	cmp	dx, bottom
 	jge	done
-	sub	cx, ax
-	sub	bx, dx
+	sub	ax, bx
+	sub	cx, dx
 	cmp	clipped, 0
 	jne	draw
+	call	Scissors
+	jmp	draw
+
+large:	call	Large_one
+	jmp	done
+	endm
+
+Scissors proc near
 	mov	clipped, 1
 	push	eax
 	push	dx
@@ -205,26 +222,29 @@ scissor:
 	dec	ax
 	shl	eax, 16
 	mov	ax, left
-	mov	fs:[bp + R_SC_LEFT_RIGHT], eax
+	mov	es:[R_SC_LEFT_RIGHT], eax
 	mov	ax, bottom
 	dec	ax
 	shl	eax, 16
 	mov	ax, top
-	mov	fs:[bp + R_SC_TOP_BOTTOM], eax
+	mov	es:[R_SC_TOP_BOTTOM], eax
 	pop	dx
 	pop	eax
-	jmp	draw
+	ret
+Scissors endp
 
-	;; a large glyph, or one at the very end of the segment
-large:	push	dx
+;; a glyph of many dwords (dx), or one at the end of the segment
+Large_one proc near
+	push	dx
 	mov	dx, 2
 	sub	fifo, dx
 	jge	short start
 	call	Room
 start:	pop	dx
-	mov	fs:[bp + R_DST_Y_X], eax
-	mov	fs:[bp + R_DST_HEIGHT_WIDTH], ecx
+	mov	es:[R_DST_Y_X], ebx
+	mov	es:[R_DST_HEIGHT_WIDTH], eax
 	mov	bx, dx
+	add	di, 4
 piece:	dec	fifo
 	jge	short fetch
 	mov	dx, 1
@@ -234,22 +254,51 @@ collect:
 	xor	al, al
 	cmp	di, limit
 	ja	short past
-	mov	al, es:[di]
+	mov	al, [di]
 	inc	di
 	jnz	short past
-	dec	di			; the last byte of 64 KB, which can only be passed once
+	dec	di			; behind the last of 64 KB only zeros follow
 	mov	limit, 0
 past:	ror	eax, 8
 	dec	cx
 	jnz	collect
-	mov	fs:[bp + R_HOST_DATA0], eax
+	mov	es:[R_HOST_DATA0], eax
 	dec	bx
 	jnz	piece
-	jmp	done
+	ret
+Large_one endp
 
-leave0:	pop	gs
-	pop	fs
+;; void __cdecl DrawGlyphs(TEXTJOB far *job): on the stack
+public	_DrawGlyphs
+_DrawGlyphs proc near
+	push	bp
+	mov	bp, sp
+	mov	bp, [bp + 4]
+	push	ebx
+	push	esi
+	push	edi
+	push	ds
+	push	es
+	push	gs
+	mov	ds, font
+	mov	es, regs
+	lgs	si, string
+	cmp	wide, 0
+	jne	words
+	cmp	word ptr widths + 2, 0
+	jne	bytes_given
+	EACH_GLYPH 0, 0
+bytes_given:
+	EACH_GLYPH 0, 1
+words:	cmp	word ptr widths + 2, 0
+	jne	words_given
+	EACH_GLYPH 1, 0
+words_given:
+	EACH_GLYPH 1, 1
+
+finish:	pop	gs
 	pop	es
+	pop	ds
 	pop	edi
 	pop	esi
 	pop	ebx
