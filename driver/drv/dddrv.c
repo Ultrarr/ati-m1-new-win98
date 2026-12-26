@@ -69,6 +69,11 @@ DWORD __loadds __far __fastcall DestroyDriver( LPDDHAL_DESTROYDRIVERDATA d )
     return( DDHAL_DRIVER_HANDLED );
 }
 
+BOOL DDActive( void )
+{
+    return( SetInfo != NULL );
+}
+
 #pragma code_seg( _INIT )
 
 static void SetRop( DWORD FAR *rops, BYTE rop )
@@ -213,6 +218,7 @@ BOOL DDGet32BitDriverName( DD32BITDRIVERDATA_t FAR *d )
 
 BOOL DDNewCallbackFns( DCICMD_t FAR *cmd )
 {
+    EvictBitmaps();                     /* DirectDraw gets all the video memory */
     SetInfo = ((LPDDHALDDRAWFNS)cmd->dwParam1)->lpSetInfo;
     return( TRUE );
 }

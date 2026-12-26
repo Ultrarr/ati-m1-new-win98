@@ -229,6 +229,8 @@ def main():
             ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 240),
             ("gditest8", [r"C:\GDITEST.EXE /B 8 /N 3000 /T 0"], ["8 bpp", "GDITEST: PASS"], 240),
             ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 240),
+            ("gdibitmap8", [r"C:\GDITEST.EXE /B 8 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
+            ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
             ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 2000 /T 0"], ["32 bpp", "GDITEST: PASS"], 240),
             ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
             ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),

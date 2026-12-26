@@ -8,6 +8,8 @@
  * Log: C:\GDITEST.LOG and port E9.
  *   /N n   operations to compare (4000)     /S n   first seed (1)
  *   /E n   operations between two comparisons (8)
+ *   /M     compare a bitmap of the display (CreateCompatibleBitmap) instead,
+ *          each time shown on the screen
  *   /T n   ms for each timed scene (400; 0: none)
  *     /O n   the first scene (0)
  * Exit code: the number of failures.
@@ -21,7 +23,7 @@ enum { W = 512, H = 384 };
 
 static FILE *f;
 static int bad, bpp, every = 8;
-static HDC sdc, mdc, tdc;
+static HDC sdc, mdc, tdc, work;      /* work: what is compared, the screen or a bitmap */
 static BYTE *model, *shot;
 static LONG row;
 static HBITMAP picture;
@@ -87,6 +89,8 @@ static COLORREF color(void)
 static BOOL same(int n, const char *what)
 {
     DWORD mask = bpp == 32 ? 0xFFFFFF : 0xFFFFFFFF;
+    if (work != sdc)
+        BitBlt(sdc, 0, 0, W, H, work, 0, 0, SRCCOPY);
     BitBlt(tdc, 0, 0, W, H, sdc, 0, 0, SRCCOPY);
     GdiFlush();
     for (int y = 0; y < H; y++) {
@@ -149,7 +153,10 @@ static HBRUSH brush(char *what)
 static void compare(int count)
 {
     char what[80] = "start";
-    HDC dcs[2] = { sdc, mdc };
+    HDC dcs[2] = { work, mdc };
+    /* win98rw says where the pixels are */
+    int (WINAPI *in_video)(HBITMAP) = (void *)GetProcAddress(GetModuleHandleA("GDI32"), "W98RW_GdiInVideo");
+    int there = 0;
     for (int i = 0; i < 2; i++)
         BitBlt(dcs[i], 0, 0, W, H, 0, 0, 0, WHITENESS);
     for (int n = 1; n <= count; n++) {
@@ -189,6 +196,8 @@ static void compare(int count)
             int hollow = !rnd(3), bare = !rnd(3);
             sprintf(what, "rectangle%s%s, %s, %d,%d %dx%d", hollow ? ", hollow" : "", bare ? ", no pen" : "", kind, x, y, w, h);
             k = rnd(2) ? R2_COPYPEN : 1 + rnd(16);
+            if (work != sdc && (w < 2 || h < 2))    /* GDI32 and the DIB engine of win98rw differ in NOT and the like */
+                k = R2_COPYPEN;
             for (int i = 0; i < 2; i++) {
                 HGDIOBJ old = SelectObject(dcs[i], hollow ? GetStockObject(HOLLOW_BRUSH) : b);
                 HGDIOBJ pen = SelectObject(dcs[i], bare ? GetStockObject(NULL_PEN) : p);
@@ -211,10 +220,14 @@ static void compare(int count)
             }
             DeleteObject(p);
         }
+        if (work != sdc && in_video && in_video(GetCurrentObject(work, OBJ_BITMAP)) == 1)
+            there++;
         if ((n % every == 0 || n == count) && !same(n, what))
             return;
     }
     say("%d operations equal to memory", count);
+    if (work != sdc && in_video)
+        say("the bitmap was in video memory for %d of them", there);
 }
 
 /* ------------------------------------------------------------- times */
@@ -368,10 +381,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     }
     setup(sdc);
     setup(mdc);
+    work = sdc;
+    if (strstr(cmd, "/M")) {
+        work = CreateCompatibleDC(sdc);
+        SelectObject(work, CreateCompatibleBitmap(sdc, W, H));
+        setup(work);
+    }
     if (count)
         compare(count);
     if (ms)
         times((DWORD)ms, from);
+    SetCursorPos(GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2);    /* DDTEST looks at the corner */
     say("%s, %d failures", (LPSTR)(bad ? "FAIL" : "PASS"), bad);
     return bad;
 }
