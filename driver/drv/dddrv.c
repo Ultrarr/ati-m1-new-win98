@@ -54,6 +54,7 @@ typedef struct {
 /* missing in vmdisp9x's headers */
 #define CAPS2_NONLOCALVIDMEM     0x200ul
 #define CAPS2_NONLOCALVIDMEMCAPS 0x400ul    /* blits from there have caps of their own: none */
+#define CAPS2_FLIPNOVSYNC        0x400000ul
 #define SCAPS_LOCALVIDMEM        0x10000000ul
 #define SCAPS_NONLOCALVIDMEM     0x20000000ul
 
@@ -159,6 +160,7 @@ BOOL DDCreateDriverObject( int bReset )
 
     h->info.ddCaps.dwSize         = sizeof( h->info.ddCaps );
     h->info.ddCaps.dwCaps         = DDCAPS_GDI | DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_COLORKEY;
+    h->info.ddCaps.dwCaps2        = CAPS2_FLIPNOVSYNC;
     h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
