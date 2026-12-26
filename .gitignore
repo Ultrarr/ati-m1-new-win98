@@ -5,3 +5,5 @@
 __pycache__/
 /stand/agent/w98agent.exe
 bench/D3BENCH.EXE
+bench/DDTEST.EXE
+/driver/build/

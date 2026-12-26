@@ -1,0 +1,58 @@
+# ATIM1.DRV, ATIM1.VXD (Open Watcom) and ATIM1DD.DLL (MinGW-w64) in build/.
+# Open Watcom's wcc, wcc386, wasm, wlink, wlib and wrc must be on the PATH and
+# WATCOM set; its linker must know the systems "windows", "dos" and "win_vxd".
+V    = ../reference/vmdisp9x
+B    = build
+MCC  = i686-w64-mingw32-gcc
+HOST = gcc
+
+INC16 = -I. -Idrv -I$(V) -I$(V)/ddk -I$(WATCOM)/h/win -I$(WATCOM)/h
+C16   = wcc -q -wx -s -zu -zls -4 -zW -wcd=303 $(INC16)
+C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(V) -I$(V)/ddk -I$(V)/vmware -I$(WATCOM)/h/win -I$(WATCOM)/h
+CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
+
+DRV = enable init modes scrsw dibcall palette control dddrv rt16
+OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibthunk.obj $(B)/sswhook.obj
+
+all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1.inf
+
+$(B)/%.obj: drv/%.c m1info.h drv/m1drv.h | $(B)
+	$(C16) -fo=$@ $<
+$(B)/u4d.obj: drv/u4d.asm | $(B)
+	wasm -q -fo=$@ $<
+$(B)/%.obj: $(V)/%.asm | $(B)
+	wasm -q -fo=$@ $<
+$(B)/%.bin: $(V)/res/%.c | $(B)
+	wcc -q -fo=$(B)/r_$*.obj $(INC16) $<
+	wlink op quiet disable 1014, 1023 name $@ sys dos output raw file $(B)/r_$*.obj
+$(B)/atim1.res: drv/atim1.rc $(B)/config.bin $(B)/colortab.bin $(B)/fonts.bin $(B)/fonts120.bin
+	wrc -q -r -ad -bt=windows -fo=$@ -I$(B) -I$(WATCOM)/h/win -I$(WATCOM)/h $<
+$(B)/dibeng.lib: $(V)/ddk/dibeng.lbc
+	wlib -b -q -n -fo -ii @$< $@
+$(B)/fixlink: $(V)/fixlink/fixlink.c | $(B)
+	$(HOST) -w -o $@ $<
+$(B)/atim1.drv: $(OBJ) $(B)/dibeng.lib $(B)/atim1.res $(B)/fixlink drv/atim1.lnk
+	cd $(B) && wlink op quiet, start=DriverInit_ disable 2055 @../drv/atim1.lnk
+	wrc -q $(B)/atim1.res $@
+	$(B)/fixlink -40 $@
+
+$(B)/atim1vxd.obj: vxd/atim1vxd.c m1info.h | $(B)
+	$(C32) -fo=$@ $<
+$(B)/vxd_lib.obj: $(V)/vxd_lib.c | $(B)
+	$(C32) -fo=$@ $<
+$(B)/atim1.vxd: $(B)/atim1vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim1vxd.lnk
+	cd $(B) && wlink op quiet @../vxd/atim1vxd.lnk
+	$(B)/fixlink -vxd32 $@
+
+$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1dd.def m1info.h $(B)/fixlink
+	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim1dd.c hal/atim1dd.def -lkernel32 -lgcc \
+	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
+	$(B)/fixlink -shared $@
+
+$(B)/atim1.inf: atim1.inf | $(B)
+	sed 's/$$/\r/' $< > $@
+$(B):
+	mkdir -p $@
+clean:
+	rm -rf $(B)
+.PHONY: all clean
