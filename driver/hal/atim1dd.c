@@ -3,7 +3,7 @@
  * key by the drawing engine, page flips.
  *
  * DDRAW loads it above 2 GB with shared sections, so one copy serves all
- * processes. It imports nothing: the calls come with the Win16 lock held.
+ * processes. It imports only from KERNEL32: the calls come with the Win16 lock held.
  *
  * Registers from the headers of the MIT-licensed DRM and X.org drivers.
  * SPDX-License-Identifier: MIT */

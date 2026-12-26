@@ -2,10 +2,10 @@
 """Runs the driver on win98rw in 86Box: Pentium MMX 200, Rage Pro PCI, 8 MB.
 
   emutest.py --box DIR --image win98rw.img --runner RUNNER.EXE --out DIR
-             [--driver driver/build --ddtest bench/DDTEST.EXE]
+             [--driver driver/build --bench bench]
 
 With --driver, one machine installs it from its INF, then each test runs on
-its own copy of that disk, all at the same time. Without it only the boot to
+its own copy of that disk, as many at a time as there are processors. Without it only the boot to
 the desktop is checked. Needs mtools. Exit code 1: a test failed; the logs and
 a picture of each failed machine's screen stay in --out.
 """
@@ -24,6 +24,10 @@ from pathlib import Path
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
 DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1.inf")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3BENCH.EXE")
+# D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
+PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
+            "texture_switch": "d31d7ee4", "texture_upload": "adea73ef"}
 
 CONFIG = """[General]
 vid_renderer = sdl_software
@@ -180,17 +184,32 @@ def install(a):
     return m
 
 
+def pictures(log):
+    """each of the 3 DirectX versions drew each scene as it should"""
+    ok = True
+    for dx in "678":
+        for scene, crc in PICTURES.items():
+            line = [s for s in log.splitlines() if s.startswith(f"D3BENCH: dx{dx} {scene}")]
+            if len(line) != 1 or not line[0].endswith("crc " + crc):
+                print(f"d3bench: dx{dx} {scene.strip()}: not the picture {crc}: {line}")
+                ok = False
+    return ok
+
+
 def test(a, base, name, lines, want, timeout):
     m = Machine(a, name, base.disk)
     if (base.dir / "nvr").is_dir():
         shutil.copytree(base.dir / "nvr", m.dir / "nvr")
-    if a.ddtest:
-        m.put(a.ddtest, "/DDTEST.EXE")
+    if a.bench:
+        for f in BENCH_FILES:
+            m.put(a.bench / f, f"/{f}")
     m.put(lines, "/RUN.CMD")
     ok = m.run("RUN done", timeout)
     log = m.text()
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
+    if name == "d3bench":
+        ok = pictures(log) and ok
     return name, ok, m
 
 
@@ -198,7 +217,7 @@ def main():
     p = argparse.ArgumentParser()
     for o in ("box", "image", "runner", "out"):
         p.add_argument("--" + o, type=Path, required=True)
-    for o in ("driver", "ddtest"):
+    for o in ("driver", "bench"):
         p.add_argument("--" + o, type=Path)
     a = p.parse_args()
 
@@ -207,16 +226,18 @@ def main():
         tests = [
             ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 8000"], ["DDTEST: PASS, 16 bpp"], 240),
             ("ddtest8", [r"C:\DDTEST.EXE /B 8 /N 3000"], ["DDTEST: PASS, 8 bpp"], 240),
+            ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
+            ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
         ]
     else:
         tests = [("desktop", [], ["RUN start"], 120)]
     failed = 0
-    with ThreadPoolExecutor(len(tests)) as pool:
+    with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "HALTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "HALTEST", "D3DTEST: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

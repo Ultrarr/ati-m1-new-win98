@@ -102,13 +102,13 @@ jobs:
         shell: bash
         run: |
           args=(--box box --image win98rw.img --runner built/RUNNER.EXE --out logs)
-          if [ -d built/driver ]; then args+=(--driver built/driver --ddtest built/DDTEST.EXE); fi
+          if [ -d built/driver ]; then args+=(--driver built/driver --bench built); fi
           python3 -u ci/emutest.py "${args[@]}" | tee result.txt
 
       - name: Summary
         if: always()
         run: |
-          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|HALTEST)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|HALTEST|D3DTEST|D3BENCH: done)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         if: always()
