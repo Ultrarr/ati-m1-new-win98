@@ -5,4 +5,5 @@
 - План: [docs/PLAN.md](docs/PLAN.md)
 - Драйвер, сборка и проверки: [docs/DRIVER.md](docs/DRIVER.md)
 - Замеры штатного драйвера: [docs/BENCH.md](docs/BENCH.md)
+- CI: [docs/CI.md](docs/CI.md)
 - Справочные исходники: [reference/README.md](reference/README.md)
