@@ -256,12 +256,15 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
         s->chip = f->chip;
 }
 
+static struct context3d *owner; /* whose states the registers hold */
+
 static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSLcl;
     DWORD h = l->lpSurfMore->dwSurfaceHandle;
     if (h)
         describe(add_surf(d->lpDDLcl, GetCurrentProcessId(), h), l);
+    owner = NULL;
     texels_changed = 1;
     d->ddRVal = DD_OK;
     return HANDLED;
@@ -293,7 +296,7 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
 #define STATES 256
 #define STAGE_STATES 32
 #define ALPHA_OLD 0x100         /* our own ALPHAOP: the texture's alpha if it has any, else the vertex's */
-typedef struct {
+typedef struct context3d {
     DWORD id;                   /* what the runtime knows it by; 0: free */
     DWORD pid, used;
     LPDDRAWI_DIRECTDRAW_LCL dd;
@@ -305,8 +308,6 @@ typedef struct {
 #define CONTEXTS 32
 static CONTEXT3D contexts[CONTEXTS];
 static DWORD next_id;
-
-static CONTEXT3D *owner;        /* whose states the registers hold */
 
 static BOOL drawable(LPDDRAWI_DDRAWSURFACE_LCL l)
 {
@@ -328,6 +329,8 @@ static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
         d->ddrval = DDERR_INVALIDPIXELFORMAT;
         return HANDLED;
     }
+    if (owner == c)
+        owner = NULL;
     if (owner == c)
         owner = NULL;
     memset(c, 0, sizeof *c);
@@ -500,7 +503,9 @@ static struct {
 } vs;
 
 static DWORD fvf, stride;       /* of the vertices at hand */
-static BOOL stale;              /* states changed since the registers were set */
+static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
+static SURF *bound;             /* the only texture, when another like it can take its place */
+static DWORD at_target, at_depth;       /* where the surfaces drawn to were */
 
 static const BYTE test_of[9] = { 7, 0, 1, 3, 2, 5, 6, 4, 7 };   /* by D3DCMP */
 
@@ -627,12 +632,33 @@ static SURF *texture(const CONTEXT3D *c, int stage)
     return t && t->chip ? t : NULL;
 }
 
+/* the addresses and sizes of the first texture's levels, down to that of
+ * 2^low texels; what SCALE_3D_CNTL needs for them */
+static DWORD levels(const DWORD *s, const SURF *t, DWORD low, DWORD size)
+{
+    BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
+    DWORD mip = s[D3DTSS_MIPFILTER], r3;
+
+    if (low > t->size)
+        low = t->size;
+    size |= t->lw | (DWORD)t->size << 4 | (DWORD)t->lh << 8 | low << 12;
+    if (mip <= D3DTFP_NONE || low == t->size) {
+        r3 = S3_NO_MIPS | S3_MIN(lin ? 2 : 0);
+        set(TEXOFS + t->size, t->ofs[0]);
+    } else {
+        r3 = S3_MIN((lin ? 2 : 0) | (mip == D3DTFP_LINEAR));
+        for (DWORD n = 0; n <= t->size - low; n++)
+            set(TEXOFS + t->size - (int)n, t->ofs[n]);
+    }
+    set(TEXSIZE, size);
+    return r3;
+}
+
 /* the registers of a texture, or two */
 static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
 {
     const DWORD *s = c->tss[0], *s2 = c->tss[1];
-    DWORD cntl = 0, mip = s[D3DTSS_MIPFILTER], low, size;
-    BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
+    DWORD cntl = 0, low, size = 0;
 
     *widths |= (DWORD)t->chip << 28;
     if (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
@@ -642,7 +668,6 @@ static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *
         cntl |= TC_CLAMP_S;
     if (s[D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP)
         cntl |= TC_CLAMP_T;
-    size = t->lw | (DWORD)t->size << 4 | (DWORD)t->lh << 8;
 
     if (t2) {
         DWORD low2 = (DWORD)(t2->size - (t2->close - 1)), op = s2[D3DTSS_COLOROP];
@@ -664,18 +689,7 @@ static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *
             cntl |= TC_SECOND_STW;
         set(TEX2, t2->ofs[0]);
     }
-    if (low > t->size)
-        low = t->size;
-    size |= low << 12;
-    if (mip <= D3DTFP_NONE || low == t->size) {
-        *r3 |= S3_NO_MIPS | S3_MIN(lin ? 2 : 0);
-        set(TEXOFS + t->size, t->ofs[0]);
-    } else {
-        *r3 |= S3_MIN((lin ? 2 : 0) | (mip == D3DTFP_LINEAR));
-        for (DWORD n = 0; n <= t->size - low; n++)
-            set(TEXOFS + t->size - (int)n, t->ofs[n]);
-    }
-    set(TEXSIZE, size);
+    *r3 |= levels(s, t, low, size);
 
     if (c->rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
         set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
@@ -700,6 +714,21 @@ static int uv_offset(int n)
     return o;
 }
 
+/* Programs change the texture far more often than anything else. When the
+ * new one has the same format as the old, only its addresses and size
+ * differ. */
+static BOOL retexture(const CONTEXT3D *c)
+{
+    const SURF *old = bound;
+    SURF *t;
+    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha)
+        return FALSE;
+    set(SCALE3D, (held[SCALE3D] & ~(S3_NO_MIPS | S3_MIN(3))) |
+                 levels(c->tss[0], t, (DWORD)(t->size - (t->levels - 1)), 0));
+    bound = t;
+    return TRUE;
+}
+
 /* brings the registers and vs up to the states; FALSE: no target */
 static BOOL prepare(CONTEXT3D *c)
 {
@@ -718,6 +747,9 @@ static BOOL prepare(CONTEXT3D *c)
         known = 0;
     }
     owner = c;
+    bound = NULL;
+    at_target = c->rt->lpGbl->fpVidMem;
+    at_depth = z ? z->fpVidMem : 0;
     g = c->rt->lpGbl;
     pf = format_of(c->rt);
     ofs = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8);
@@ -781,6 +813,8 @@ static BOOL prepare(CONTEXT3D *c)
                 ones(RGB_BITS);         /* this one always takes the vertex's colour */
         }
         cntl = textures(c, t, t2, &r3, &widths);
+        if (!t2 && !rs[D3DRENDERSTATE_COLORKEYENABLE])
+            bound = t;
     } else
         set(KEY, 0);
     if (r3 & S3_TEXTURE)
@@ -1324,15 +1358,24 @@ static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
     }
 }
 
+static BOOL is_old_state(DWORD s)
+{
+    return s == D3DRENDERSTATE_TEXTUREADDRESS || s == D3DRENDERSTATE_TEXTUREADDRESSU ||
+           s == D3DRENDERSTATE_TEXTUREADDRESSV || s == D3DRENDERSTATE_TEXTUREMAG ||
+           s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND;
+}
+
 static PARSE_UNKNOWN parse_unknown;
 
 #define READY() \
-    if (stale || owner != c) { \
+    if (stale == NEW_TEXTURE && retexture(c)) \
+        stale = FRESH; \
+    else if (stale) { \
         forget(); \
         if (!prepare(c)) { d->ddrval = DDERR_SURFACELOST; return HANDLED; } \
         fill_mode = c->rs[D3DRENDERSTATE_FILLMODE]; \
         choose(); \
-        stale = FALSE; \
+        stale = FRESH; \
     }
 #define V(i) (v + (DWORD)(i) * size)
 
@@ -1361,11 +1404,15 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
     c->used = ++tick;
     if (m1->reinit)
         engine_init();
+    /* a texture's colour key can change without a command */
+    if (owner != c || !in_3d || texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType || !c->rt ||
+        c->rt->lpGbl->fpVidMem != at_target || (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth)
+        stale = STALE;
+    forget();                           /* other vertices at the same addresses */
     fvf = d->dwVertexType;
     stride = size < sizeof corner[0] ? size : sizeof corner[0];
     if (!bm)
         m1->busy = 1;
-    stale = TRUE;
 
     while (p < end) {
         const D3DHAL_DP2COMMAND *cmd = (const D3DHAL_DP2COMMAND *)p;
@@ -1380,25 +1427,34 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             for (i = 0; i < n; i++, q += 8) {
                 DWORD s = ((const DWORD *)q)[0], val = ((const DWORD *)q)[1];
                 if (s < STATES) {
-                    c->rs[s] = val;
                     if (d->lpdwRStates)
                         d->lpdwRStates[s] = val;
+                    if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
+                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val && stale == FRESH)
+                            stale = NEW_TEXTURE;
+                    } else if (c->rs[s] != val || is_old_state(s))
+                        stale = STALE;
+                    c->rs[s] = val;
                     old_state(c, s, val);
                 }
             }
-            stale = TRUE;
             break;
         case D3DDP2OP_TEXTURESTAGESTATE:
             for (i = 0; i < n; i++, q += 8) {
                 const D3DHAL_DP2TEXTURESTAGESTATE *s = (const D3DHAL_DP2TEXTURESTAGESTATE *)q;
                 if (s->wStage < 2 && s->TSState < STAGE_STATES) {
                     DWORD *t = c->tss[s->wStage];
+                    if (t[s->TSState] == s->dwValue && s->TSState != D3DTSS_ADDRESS)
+                        continue;
                     t[s->TSState] = s->dwValue;
                     if (s->TSState == D3DTSS_ADDRESS)
                         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
+                    if (s->wStage || s->TSState != D3DTSS_TEXTUREMAP)
+                        stale = STALE;
+                    else if (stale == FRESH)
+                        stale = NEW_TEXTURE;
                 }
             }
-            stale = TRUE;
             break;
         case D3DDP2OP_VIEWPORTINFO: {
             const D3DHAL_DP2VIEWPORTINFO *s = (const D3DHAL_DP2VIEWPORTINFO *)q;
@@ -1409,7 +1465,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                 c->vh = (int)s->dwHeight;
             }
             q = (const BYTE *)s;
-            stale = TRUE;
+            stale = STALE;
             break;
         }
         case D3DDP2OP_SETRENDERTARGET: {
@@ -1421,7 +1477,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                 c->zb = z ? z->lcl : NULL;
             }
             q = (const BYTE *)s;
-            stale = TRUE;
+            stale = STALE;
             break;
         }
         case D3DDP2OP_WINFO:
@@ -1437,14 +1493,14 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_CLEAR:
             clear(c, (const D3DHAL_DP2CLEAR *)q, n);
             q += 16 + n * sizeof(RECT);
-            stale = TRUE;
+            stale = STALE;
             break;
         case D3DDP2OP_TEXBLT:
             for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2TEXBLT))
                 load_texture(c, (const D3DHAL_DP2TEXBLT *)q);
             if (!bm)
                 m1->busy = 1;
-            stale = TRUE;
+            stale = STALE;
             break;
 
         /* ---- points and lines */
