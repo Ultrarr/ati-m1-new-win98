@@ -1,0 +1,121 @@
+name: CI
+
+# Every PR and every push to the main branch: the builds, a check of the
+# driver's files, and the driver on win98rw in 86Box (docs/CI.md).
+# The steps that need driver/ are skipped while a branch does not have it.
+on:
+  push:
+    branches: [claude/ati-m1-win98-driver-mkbn38]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends gcc-mingw-w64-i686
+          git submodule update --init --recursive --depth 1 reference/vmdisp9x
+
+      - uses: actions/cache@v4
+        with:
+          path: watcom
+          key: watcom-${{ hashFiles('ci/versions.env', 'ci/watcom.sh') }}
+
+      - name: Open Watcom
+        run: |
+          bash ci/watcom.sh watcom
+          echo "WATCOM=$PWD/watcom" >> "$GITHUB_ENV"
+          echo "$PWD/watcom/binl64" >> "$GITHUB_PATH"
+
+      - name: Test stand
+        run: |
+          python3 -m py_compile tools/w98.py ci/*.py
+          cd stand/agent && INCLUDE="$WATCOM/h:$WATCOM/h/nt" wmake
+
+      - name: Driver
+        if: hashFiles('driver/Makefile') != ''
+        run: |
+          make -C driver
+          python3 ci/checkdrv.py driver/build
+
+      - name: Test programs
+        run: |
+          mkdir out
+          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -s -mwindows -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c
+          if [ -f bench/Makefile ]; then make -C bench; cp bench/*.EXE out/; fi
+          if [ -d driver/build ]; then
+            mkdir out/driver
+            cp driver/build/atim1.{drv,vxd,inf} driver/build/atim1dd.dll out/driver/
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atim1
+          path: out/
+
+  emulator:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: atim1
+          path: built
+
+      - uses: actions/cache@v4
+        id: box
+        with:
+          path: box
+          key: 86box-${{ hashFiles('ci/versions.env', 'ci/86box.sh', 'ci/86box-e9.patch') }}
+
+      - name: Build 86Box
+        if: steps.box.outputs.cache-hit != 'true'
+        run: |
+          bash ci/86box-deps.sh build
+          bash ci/86box.sh box
+
+      - name: Libraries of 86Box and win98rw
+        run: |
+          bash ci/86box-deps.sh run
+          . ci/versions.env
+          curl -fsSL --retry 3 -o win98rw.img "$W98RW_URL"
+          echo "$W98RW_SHA256  win98rw.img" | sha256sum -c -
+
+      - name: Run on win98rw
+        shell: bash
+        run: |
+          args=(--box box --image win98rw.img --runner built/RUNNER.EXE --out logs)
+          if [ -d built/driver ]; then args+=(--driver built/driver --ddtest built/DDTEST.EXE); fi
+          python3 -u ci/emutest.py "${args[@]}" | tee result.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|HALTEST)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            logs/*/e9.log
+            logs/*/86box.out
+            logs/*/screen.png
+          if-no-files-found: ignore
