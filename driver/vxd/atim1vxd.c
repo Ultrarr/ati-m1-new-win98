@@ -80,6 +80,30 @@ static BOOL regs_at(DWORD lin)
     return (reg(R_CONFIG_CHIP_ID) & 0xFFFF) == info->chip;
 }
 
+static void pci_write(DWORD dev, DWORD reg, DWORD v)
+{
+    outpd(0xCF8, 0x80000000ul | dev << 8 | reg);
+    outpd(0xCFC, v);
+}
+
+/* one physical block for the chip's bus master, on a 16 KB boundary; without
+ * it the driver works, but slower */
+static void init_bm(DWORD dev)
+{
+    DWORD n, phys = 0, lin;
+    for (n = M1_BM_PAGES; n >= 16; n /= 2) {
+        lin = _PageAllocate(n, PG_SYS, 0, 3, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
+        if (!lin)
+            continue;
+        info->bm_lin = lin;
+        info->bm_phys = phys;
+        info->bm_pages = n;
+        /* the upper half are status bits that a 1 clears */
+        pci_write(dev, 4, (pci(dev, 4) & 0xFFFF) | 4);
+        return;
+    }
+}
+
 static BOOL init_card(void)
 {
     DWORD dev = find_card(), aux;
@@ -101,6 +125,7 @@ static BOOL init_card(void)
         return FALSE;
     if (vram_size() < info->vram)
         info->vram = vram_size();
+    init_bm(dev);
     return TRUE;
 }
 

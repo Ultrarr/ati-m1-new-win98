@@ -4,10 +4,11 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   1
+#define M1_VERSION   3
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
+#define M1_BM_PAGES  64         /* for the bus master: 16 KB of table, the rest packets */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -23,6 +24,8 @@ typedef struct {
     DWORD CanCreateSurface, CreateSurface, DestroySurface;
     DWORD Lock, Unlock, Blt, GetBltStatus, Flip, GetFlipStatus;
     DWORD WaitForVerticalBlank, FlipToGDISurface, SetExclusiveMode;
+    DWORD GetDriverInfo;
+    DWORD d3d_global, d3d_callbacks;    /* D3DHAL_GLOBALDRIVERDATA, D3DHAL_CALLBACKS */
 } M1CB32;
 
 typedef struct {
@@ -36,6 +39,8 @@ typedef struct {
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
     volatile DWORD busy;        /* the 32-bit half gave the engine work */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
+    DWORD bm_lin, bm_phys, bm_pages;    /* memory the chip fetches from; 0 pages: none */
+    volatile DWORD bm_tail;     /* where the chip shall stop, physical; 0: not used */
     DWORD nmodes;
     M1MODE modes[M1_MODES];
     M1CB32 cb;
@@ -44,12 +49,21 @@ typedef struct {
 
 /* Registers, offsets from regs_lin. Names and values as in the MIT-licensed
  * drivers of DRM and X.org. */
+#define R_BM_GUI_TABLE       0x1B8
+#define R_VERTEX(n)          (0x240 + (n) * 0x20)    /* S T W SPEC Z ARGB X_Y */
+#define R_VERTEX2_1          0x328      /* S T W of the second texture */
+#define R_VERTEX2_2          0x334
+#define R_VERTEX2_3          0x2A0
+#define R_ONE_OVER_AREA_UC   0x300      /* starts the triangle */
+#define R_SETUP_CNTL         0x304
 #define R_CRTC_OFF_PITCH     0x414
 #define R_CRTC_INT_CNTL      0x418
 #define   CRTC_VBLANK        0x00000001ul
 #define   CRTC_VBLANK_INT    0x00000004ul   /* a blank has begun; 1 clears */
 #define   CRTC_INT_ENABLES   0x2555528Aul   /* the enable bits we keep */
 #define R_BUS_CNTL           0x4A0
+#define   BUS_MASTER_DIS     0x00000040ul
+#define   BUS_EXT_REG_EN     0x08000000ul
 #define R_MEM_CNTL           0x4B0
 #define R_GEN_TEST_CNTL      0x4D0
 #define   GUI_ENGINE_ENABLE  0x00000100ul
@@ -58,11 +72,18 @@ typedef struct {
 #define R_DST_Y_X            0x50C
 #define R_DST_HEIGHT_WIDTH   0x518
 #define R_DST_CNTL           0x530
+#define R_Z_OFF_PITCH        0x548
+#define R_Z_CNTL             0x54C
+#define R_ALPHA_TST_CNTL     0x550
 #define R_SRC_OFF_PITCH      0x580
 #define R_SRC_Y_X            0x58C
 #define R_SRC_HEIGHT1_WIDTH1 0x598
 #define R_SRC_CNTL           0x5B4
+#define   SRC_BM_TO_REGS     0x00000F00ul   /* bus master on, in step with the engine, memory to registers */
+#define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
 #define R_SCALE_3D_CNTL      0x5FC
+#define R_BM_GUI_TABLE_CMD   0x64C
+#define R_PAT_REG0           0x680
 #define R_PAT_CNTL           0x688
 #define R_SC_LEFT_RIGHT      0x6A8
 #define R_SC_TOP_BOTTOM      0x6B4
@@ -77,5 +98,8 @@ typedef struct {
 #define R_FIFO_STAT          0x710
 #define R_CONTEXT_MASK       0x720
 #define R_GUI_STAT           0x738
+#define R_TEX_SIZE_PITCH     0x770
+#define R_TEX_CNTL           0x774
+#define R_SECONDARY_TEX_OFF  0x778
 
 #endif

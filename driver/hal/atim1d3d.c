@@ -1,0 +1,1741 @@
+/* ATIM1DD.DLL, Direct3D: a DirectX 7 style driver (DrawPrimitives2 and
+ * surface handles) for the triangle setup engine of the Rage Pro family.
+ *
+ * The runtime transforms and clips. A call of DrawPrimitives2 brings a list
+ * of commands: states are only noted, the registers that differ are written
+ * before the next triangle, and the vertices go straight into the chip's
+ * three vertex slots. A vertex that is still in a slot is not sent again.
+ *
+ * Registers from the headers of the MIT-licensed DRM, Mesa and X.org
+ * drivers.
+ * SPDX-License-Identifier: MIT */
+#include <initguid.h>
+#include "m1hal.h"
+#include <d3dhal.h>
+
+/* missing in MinGW's headers */
+struct _DDHAL_CREATESURFACEEXDATA {
+    DWORD dwFlags;
+    LPDDRAWI_DIRECTDRAW_LCL lpDDLcl;
+    LPDDRAWI_DDRAWSURFACE_LCL lpDDSLcl;
+    HRESULT ddRVal;
+};
+struct _DDHAL_DESTROYDDLOCALDATA {
+    DWORD dwFlags;
+    LPDDRAWI_DIRECTDRAW_LCL pDDLcl;
+    HRESULT ddRVal;
+};
+struct _D3DHAL_VALIDATETEXTURESTAGESTATEDATA {
+    ULONG_PTR dwhContext;
+    DWORD dwFlags;
+    ULONG_PTR dwReserved;
+    DWORD dwNumPasses;
+    HRESULT ddrval;
+};
+#define PLEASEALLOC_BLOCKSIZE   2
+#define MISC2_CREATESURFACEEX   2
+#define MISC2_DESTROYDDLOCAL    8
+#define CB3_VALIDATE            4
+#define CB3_DRAWPRIMITIVES2     8
+#define CONTEXT_BAD             0x200
+#define COMMAND_UNPARSED        MAKE_DDHRESULT(3000)
+typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
+
+/* SCALE_3D_CNTL */
+#define S3_EXPAND       (1u << 0)       /* 5 and 6 bit texels to the full 8 bits */
+#define S3_DITHER_TABLE (1u << 1)
+#define S3_DITHER       (1u << 2)
+#define S3_TEXTURE      (2u << 6)
+#define S3_SHADE        (3u << 6)
+#define S3_BLEND        (1u << 11)
+#define S3_FOG          (2u << 11)
+#define S3_SRC(f)       ((DWORD)(f) << 16)
+#define S3_DST(f)       ((DWORD)(f) << 19)
+#define S3_REPLACE      (0u << 22)
+#define S3_MODULATE     (1u << 22)
+#define S3_DECAL        (2u << 22)
+#define S3_LIGHT        (3u << 22)
+#define S3_NO_MIPS      (1u << 24)
+#define S3_MAG_LINEAR   (1u << 25)
+#define S3_MIN(f)       ((DWORD)(f) << 26)  /* 1: between two levels, 2: inside one */
+#define S3_TEX_ALPHA    (1u << 30)
+/* TEX_CNTL */
+#define TC_COMPOSITE    (1u << 8)
+#define TC_COMBINE(n)   ((DWORD)(n) << 9)   /* 0 blend, 1 modulate, 2 add after lighting */
+#define TC_C_MIN_LINEAR (1u << 11)
+#define TC_C_MAG_LINEAR (1u << 12)
+#define TC_C_ALPHA      (1u << 13)
+#define TC_CLAMP_S      (1u << 17)
+#define TC_CLAMP_T      (1u << 18)
+#define TC_FLUSH        (1u << 23)
+#define TC_C_CLAMP_S    (1u << 24)
+#define TC_C_CLAMP_T    (1u << 25)
+#define TC_SECOND_STW   (1u << 31)
+/* ALPHA_TST_CNTL */
+#define AT_ENABLE       (1u << 0)
+#define AT_OUR_ALPHA    (1u << 12)
+#define AT_SPECULAR     (1u << 31)
+
+#define LEVELS 11                       /* 1024 to 1 */
+
+void *memset(void *d, int c, size_t n)
+{
+    BYTE *p = d;
+    __asm__ volatile("rep stosb" : "+D"(p), "+c"(n) : "a"(c) : "memory");
+    return d;
+}
+void *memcpy(void *d, const void *s, size_t n)
+{
+    void *p = d;
+    DWORD w = n / 4;
+    __asm__ volatile("rep movsl" : "+D"(p), "+S"(s), "+c"(w) : : "memory");
+    w = n & 3;
+    __asm__ volatile("rep movsb" : "+D"(p), "+S"(s), "+c"(w) : : "memory");
+    return d;
+}
+
+/* ------------------------------------------------------------ formats */
+
+typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
+static const FORMAT texture_formats[] = {
+    { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
+    { 16, 0,          0x7C00,   0x03E0, 0x001F, 3 },
+    { 16, 0x8000,     0x7C00,   0x03E0, 0x001F, 3 },
+    { 16, 0xF000,     0x0F00,   0x00F0, 0x000F, 15 },
+    { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
+    { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
+    { 8,  0,          0xE0,     0x1C,   0x03,   7 },
+};
+#define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
+
+static const FORMAT *find_format(const DDPIXELFORMAT *p)
+{
+    if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
+        return NULL;
+    for (DWORD i = 0; i < NFORMATS; i++) {
+        const FORMAT *f = &texture_formats[i];
+        if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
+            f->a == (p->dwFlags & DDPF_ALPHAPIXELS ? p->dwRGBAlphaBitMask : 0))
+            return f;
+    }
+    return NULL;
+}
+
+static DDPIXELFORMAT screen;
+
+const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    if (s->dwFlags & DDRAWISURF_HASPIXELFORMAT)
+        return &s->lpGbl->ddpfSurface;
+    if (screen.dwRGBBitCount != m1->bpp) {
+        screen.dwSize = sizeof screen;
+        screen.dwFlags = DDPF_RGB | (m1->bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
+        screen.dwRGBBitCount = m1->bpp;
+        screen.dwRBitMask = m1->bpp == 16 ? 0xF800 : 0xFF0000;
+        screen.dwGBitMask = m1->bpp == 16 ? 0x07E0 : 0x00FF00;
+        screen.dwBBitMask = m1->bpp == 16 ? 0x001F : 0x0000FF;
+    }
+    return &screen;
+}
+
+/* the chip's number for a format it can draw to, or 0 */
+static DWORD target_format(const DDPIXELFORMAT *p)
+{
+    const FORMAT *f = find_format(p);
+    return f && (f->chip == 4 || f->chip == 3 || f->chip == 6) ? f->chip : 0;
+}
+
+BOOL d3d_can_create(LPDDSURFACEDESC s)
+{
+    const DDPIXELFORMAT *p = &s->ddpfPixelFormat;
+    if (s->ddsCaps.dwCaps & DDSCAPS_ZBUFFER) {
+        if (s->dwFlags & DDSD_PIXELFORMAT)
+            return p->dwFlags & DDPF_ZBUFFER && !(p->dwFlags & DDPF_STENCILBUFFER) && p->dwZBufferBitDepth == 16;
+        return !(s->dwFlags & DDSD_ZBUFFERBITDEPTH) || s->dwZBufferBitDepth == 16;
+    }
+    if (!(s->dwFlags & DDSD_PIXELFORMAT))
+        return m1->bpp != 8;
+    if (s->ddsCaps.dwCaps & DDSCAPS_TEXTURE && !find_format(p))
+        return FALSE;
+    return !(s->ddsCaps.dwCaps & DDSCAPS_3DDEVICE) || target_format(p);
+}
+
+/* ----------------------------------------------------------- surfaces */
+
+/* What a handle stands for. Handles are small numbers that each DirectDraw
+ * object of each process counts for itself; they are kept in pages. */
+typedef struct {
+    LPDDRAWI_DDRAWSURFACE_LCL lcl;
+    BYTE chip;                  /* the texture format; 0: no texture for the chip */
+    BYTE alpha;                 /* the format has alpha */
+    BYTE lw, lh, size;          /* log2 of width, height and the larger one */
+    BYTE levels;                /* that the chip can use */
+    BYTE close;                 /* that lie one behind the other */
+    BYTE pad;
+    DWORD ofs[LEVELS];
+    DWORD spare;
+} SURF;                         /* 64 bytes */
+#define PAGES 32
+static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGES];
+static SURF surfs[PAGES][256];
+static DWORD tick;
+
+static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
+{
+    DWORD first = handle & ~255u;
+    for (int i = 0; i < PAGES; i++)
+        if (pages[i].dd == dd && pages[i].pid == pid && pages[i].first == first) {
+            pages[i].used = ++tick;
+            return &surfs[i][handle & 255];
+        }
+    return NULL;
+}
+
+/* a new page; when all are taken, the one not used for the longest time */
+static SURF *add_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
+{
+    int n = 0;
+    SURF *s = find_surf(dd, pid, handle);
+    if (s)
+        return s;
+    for (int i = 1; i < PAGES; i++)
+        if (pages[i].used < pages[n].used)
+            n = i;
+    memset(surfs[n], 0, sizeof surfs[n]);
+    pages[n].dd = dd;
+    pages[n].pid = pid;
+    pages[n].first = handle & ~255u;
+    pages[n].used = ++tick;
+    return &surfs[n][handle & 255];
+}
+
+static LPDDRAWI_DDRAWSURFACE_LCL next_level(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    for (LPATTACHLIST a = s->lpAttachList; a; a = a->lpLink) {
+        LPDDRAWI_DDRAWSURFACE_LCL n = a->lpAttached;
+        if (n && n->ddsCaps.dwCaps & DDSCAPS_TEXTURE &&
+            (n->lpGbl->wWidth < s->lpGbl->wWidth || n->lpGbl->wHeight < s->lpGbl->wHeight))
+            return n;
+    }
+    return NULL;
+}
+
+static int log2_of(DWORD n)
+{
+    int l = 0;
+    while (n >>= 1)
+        l++;
+    return l;
+}
+
+static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+    const FORMAT *f = find_format(format_of(l));
+    DWORD w = l->lpGbl->wWidth, h = l->lpGbl->wHeight, end = 0;
+
+    s->lcl = l;
+    s->chip = s->levels = s->close = 0;
+    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1))
+        return;
+    s->lw = log2_of(w);
+    s->lh = log2_of(h);
+    s->size = s->lw > s->lh ? s->lw : s->lh;
+    s->alpha = f->a != 0;
+    for (; l && s->levels < LEVELS; l = next_level(l), w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
+        LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
+        DWORD ofs = g->fpVidMem - m1->fb_lin;
+        /* the chip has no pitch for textures: the rows must lie close */
+        if (g->wWidth != w || g->wHeight != h || (DWORD)g->lPitch != w * f->bits / 8 || ofs >= m1->vram || ofs & 7)
+            break;
+        if (s->close == s->levels && (!s->levels || ofs == end))
+            s->close++;
+        end = ofs + h * (DWORD)g->lPitch;
+        s->ofs[s->levels++] = ofs;
+    }
+    if (s->levels)
+        s->chip = f->chip;
+}
+
+static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSLcl;
+    DWORD h = l->lpSurfMore->dwSurfaceHandle;
+    if (h)
+        describe(add_surf(d->lpDDLcl, GetCurrentProcessId(), h), l);
+    texels_changed = 1;
+    d->ddRVal = DD_OK;
+    return HANDLED;
+}
+
+/* A level narrower than 8 bytes needs a pitch that DirectDraw does not
+ * give by itself. In a chain such levels are left out instead. */
+DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lplpSList[0];
+    LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
+    d->ddRVal = DD_OK;
+    if (d->dwSCnt == 1 && l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) {
+        DWORD row = g->wWidth * format_of(l)->dwRGBBitCount / 8;
+        if (row && row < 8 && !(row & (row - 1))) {
+            g->lPitch = (LONG)row;
+            g->dwBlockSizeX = (row * g->wHeight + 7) & ~7u;
+            g->dwBlockSizeY = 1;
+            g->fpVidMem = PLEASEALLOC_BLOCKSIZE;
+            d->lpDDSurfaceDesc->lPitch = (LONG)row;
+            d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
+        }
+    }
+    return NOTHANDLED;
+}
+
+/* ----------------------------------------------------------- contexts */
+
+#define STATES 256
+#define STAGE_STATES 32
+#define ALPHA_OLD 0x100         /* our own ALPHAOP: the texture's alpha if it has any, else the vertex's */
+typedef struct {
+    DWORD id;                   /* what the runtime knows it by; 0: free */
+    DWORD pid, used;
+    LPDDRAWI_DIRECTDRAW_LCL dd;
+    LPDDRAWI_DDRAWSURFACE_LCL rt, zb;
+    int vx, vy, vw, vh;         /* the viewport */
+    DWORD rs[STATES];
+    DWORD tss[2][STAGE_STATES];
+} CONTEXT3D;
+#define CONTEXTS 32
+static CONTEXT3D contexts[CONTEXTS];
+static DWORD next_id;
+
+static CONTEXT3D *owner;        /* whose states the registers hold */
+
+static BOOL drawable(LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+    return l && target_format(format_of(l)) && l->lpGbl->fpVidMem - m1->fb_lin < m1->vram;
+}
+
+static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
+{
+    CONTEXT3D *c = &contexts[0];
+    for (int i = 0; i < CONTEXTS; i++) {
+        if (!contexts[i].id) {
+            c = &contexts[i];
+            break;
+        }
+        if (contexts[i].used < c->used)
+            c = &contexts[i];
+    }
+    if (!drawable(d->lpDDSLcl)) {
+        d->ddrval = DDERR_INVALIDPIXELFORMAT;
+        return HANDLED;
+    }
+    if (owner == c)
+        owner = NULL;
+    memset(c, 0, sizeof *c);
+    c->id = ++next_id * CONTEXTS + (DWORD)(c - contexts);
+    c->pid = GetCurrentProcessId();
+    c->used = ++tick;
+    c->dd = d->lpDDLcl;
+    c->rt = d->lpDDSLcl;
+    c->zb = d->lpDDSZLcl;
+    c->vw = c->rt->lpGbl->wWidth;
+    c->vh = c->rt->lpGbl->wHeight;
+    c->rs[D3DRENDERSTATE_ZENABLE] = c->zb != NULL;
+    c->rs[D3DRENDERSTATE_ZWRITEENABLE] = 1;
+    c->rs[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
+    c->rs[D3DRENDERSTATE_FILLMODE] = D3DFILL_SOLID;
+    c->rs[D3DRENDERSTATE_SHADEMODE] = D3DSHADE_GOURAUD;
+    c->rs[D3DRENDERSTATE_CULLMODE] = D3DCULL_CCW;
+    c->rs[D3DRENDERSTATE_SRCBLEND] = D3DBLEND_ONE;
+    c->rs[D3DRENDERSTATE_DESTBLEND] = D3DBLEND_ZERO;
+    c->rs[D3DRENDERSTATE_ALPHAFUNC] = D3DCMP_ALWAYS;
+    c->rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] = 1;
+    c->rs[D3DRENDERSTATE_TEXTUREFACTOR] = 0xFFFFFFFF;
+    for (int s = 0; s < 2; s++) {
+        DWORD *t = c->tss[s];
+        t[D3DTSS_COLOROP] = s ? D3DTOP_DISABLE : D3DTOP_MODULATE;
+        t[D3DTSS_ALPHAOP] = s ? D3DTOP_DISABLE : D3DTOP_SELECTARG1;
+        t[D3DTSS_COLORARG1] = t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_COLORARG2] = t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = D3DTADDRESS_WRAP;
+        t[D3DTSS_MAGFILTER] = D3DTFG_POINT;
+        t[D3DTSS_MINFILTER] = D3DTFN_POINT;
+        t[D3DTSS_MIPFILTER] = D3DTFP_NONE;
+    }
+    d->dwhContext = c->id;
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+static CONTEXT3D *find_context(ULONG_PTR id)
+{
+    CONTEXT3D *c = &contexts[id % CONTEXTS];
+    return id && c->id == id ? c : NULL;
+}
+
+static void free_context(CONTEXT3D *c)
+{
+    c->id = 0;
+    if (owner == c)
+        owner = NULL;
+}
+
+static DWORD WINAPI ContextDestroy(LPD3DHAL_CONTEXTDESTROYDATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    if (c)
+        free_context(c);
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+static DWORD WINAPI ContextDestroyAll(LPD3DHAL_CONTEXTDESTROYALLDATA d)
+{
+    for (int i = 0; i < CONTEXTS; i++)
+        if (contexts[i].pid == d->dwPID)
+            free_context(&contexts[i]);
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSurface;
+    DWORD pid = GetCurrentProcessId();
+
+    for (int i = 0; i < CONTEXTS; i++) {
+        CONTEXT3D *c = &contexts[i];
+        if (c->id && c->pid == pid && (c->rt == l || c->zb == l)) {
+            if (c->rt == l)
+                c->rt = NULL;
+            if (c->zb == l)
+                c->zb = NULL;
+            if (owner == c)
+                owner = NULL;
+        }
+    }
+    /* the handle may be gone already */
+    if (l->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE))
+        for (int i = 0; i < PAGES; i++)
+            if (pages[i].dd && pages[i].pid == pid)
+                for (int n = 0; n < 256; n++)
+                    if (surfs[i][n].lcl == l) {
+                        surfs[i][n].lcl = NULL;
+                        surfs[i][n].chip = 0;
+                        owner = NULL;
+                    }
+    d->ddRVal = DD_OK;
+    return NOTHANDLED;          /* DDRAW frees the memory */
+}
+
+static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
+{
+    DWORD pid = GetCurrentProcessId();
+    for (int i = 0; i < PAGES; i++)
+        if (pages[i].dd == d->pDDLcl && pages[i].pid == pid) {
+            pages[i].dd = NULL;
+            pages[i].used = 0;
+        }
+    d->ddRVal = DD_OK;
+    return HANDLED;
+}
+
+/* ---------------------------------------------------------- registers */
+
+int in_3d, texels_changed;
+
+/* the registers that triangles need, with what they hold */
+enum { DST, ZBUF, SC_X, SC_Y, WIDTHS, SRC, MIX, SCALE3D, ZCNTL, ALPHA, FOG, TEXCNTL, TEXSIZE, TEX2, KEYCLR, KEYMASK, KEY,
+       SETUP, DIRS, TEXOFS, NREGS = TEXOFS + LEVELS };
+static const WORD reg_of[TEXOFS] = {
+    R_DST_OFF_PITCH, R_Z_OFF_PITCH, R_SC_LEFT_RIGHT, R_SC_TOP_BOTTOM, R_DP_PIX_WIDTH, R_DP_SRC, R_DP_MIX,
+    R_SCALE_3D_CNTL, R_Z_CNTL, R_ALPHA_TST_CNTL, R_DP_FRGD_CLR, R_TEX_CNTL, R_TEX_SIZE_PITCH,
+    R_SECONDARY_TEX_OFF, R_CLR_CMP_CLR, R_CLR_CMP_MASK, R_CLR_CMP_CNTL, R_SETUP_CNTL, R_DST_CNTL,
+};
+static DWORD held[NREGS];
+static DWORD known;             /* bit n: held[n] is what the register holds */
+
+static inline void set(int n, DWORD v)
+{
+    if (held[n] == v && known >> n & 1)
+        return;
+    need(1);
+    put(n < TEXOFS ? reg_of[n] : (DWORD)R_TEX_OFF(n - TEXOFS), v);
+    held[n] = v;
+    known |= 1u << n;
+}
+
+/* back to what the blits in atim1dd.c expect */
+void leave_3d(void)
+{
+    need(7);
+    put(R_SCALE_3D_CNTL, 0);
+    put(R_Z_CNTL, 0);
+    put(R_ALPHA_TST_CNTL, 0);
+    put(R_TEX_CNTL, 0);
+    put(R_CLR_CMP_MASK, 0xFFFFFFFF);
+    put(R_SC_LEFT_RIGHT, 4095u << 16);
+    put(R_SC_TOP_BOTTOM, 16383u << 16);
+    in_3d = 0;
+    owner = NULL;
+}
+
+/* ------------------------------------------------- states to registers */
+
+/* how vertices are taken and sent */
+#define V_TEXTURE   1           /* S T W */
+#define V_TEXTURE2  2
+#define V_SPECULAR  4
+#define V_Z         8
+#define V_MIXED     16          /* the colours need arithmetic, see colours() */
+static struct {
+    DWORD how;
+    DWORD xor, and, or;         /* the vertex colour's bits */
+    int ocolor, ospecular, ouv, ouv2;   /* offsets in the vertex; 0: it has none */
+    int from;                   /* the first of a vertex's registers that is sent */
+    BOOL nothing;               /* no pixel can be drawn */
+    BOOL flat, affine;
+    BOOL twice, add, fogged, specular;  /* for V_MIXED */
+    DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
+    DWORD fog;
+} vs;
+
+static DWORD fvf, stride;       /* of the vertices at hand */
+static BOOL stale;              /* states changed since the registers were set */
+
+static const BYTE test_of[9] = { 7, 0, 1, 3, 2, 5, 6, 4, 7 };   /* by D3DCMP */
+
+static DWORD test(DWORD cmp) { return test_of[cmp < 9 ? cmp : 8]; }
+
+/* the chip's blend factors by D3DBLEND: of our colour, and of the target's */
+static const BYTE src_factor[14] = { 1, 0, 1, 1, 0, 4, 5, 6, 7, 2, 3, 4, 4, 5 };
+static const BYTE dst_factor[14] = { 0, 0, 1, 2, 3, 4, 5, 6, 7, 1, 0, 0, 5, 4 };
+
+/* what a stage's operation takes: the texture, the vertex's (or constant)
+ * colour, their product and so on */
+enum { VERTEX, TEXEL, PRODUCT, PRODUCT2, SUM, DECAL };
+
+static int kind(DWORD op, DWORD a1, DWORD a2, DWORD *other)
+{
+    BOOL t1 = (a1 & 15) == D3DTA_TEXTURE, t2 = (a2 & 15) == D3DTA_TEXTURE;
+    *other = t1 ? a2 : a1;
+    switch (op) {
+    case D3DTOP_DISABLE:
+        *other = D3DTA_DIFFUSE;
+        return VERTEX;
+    case D3DTOP_SELECTARG1:
+        *other = a1;
+        return t1 ? TEXEL : VERTEX;
+    case D3DTOP_SELECTARG2:
+        *other = a2;
+        return t2 ? TEXEL : VERTEX;
+    }
+    if (t1 && t2)
+        return TEXEL;
+    if (!t1 && !t2)
+        return VERTEX;
+    switch (op) {
+    case D3DTOP_MODULATE2X: case D3DTOP_MODULATE4X:
+        return PRODUCT2;
+    case D3DTOP_ADD: case D3DTOP_ADDSIGNED: case D3DTOP_ADDSMOOTH:
+        return SUM;
+    case D3DTOP_BLENDTEXTUREALPHA: case D3DTOP_BLENDTEXTUREALPHAPM:
+        return t1 ? DECAL : PRODUCT;
+    }
+    return PRODUCT;
+}
+
+/* the vertex colour's masks for an argument, in the bits of part */
+static void argument(DWORD arg, DWORD factor, DWORD part)
+{
+    if ((arg & 15) == D3DTA_TFACTOR) {
+        vs.and &= ~part;
+        vs.or = (vs.or & ~part) | (factor & part);
+        if (arg & D3DTA_COMPLEMENT)
+            vs.or ^= part;
+    } else if (arg & D3DTA_COMPLEMENT)
+        vs.xor |= part;
+}
+static void ones(DWORD part) { vs.or |= part; }
+static void zeros(DWORD part) { vs.and &= ~part; vs.or &= ~part; }
+#define RGB_BITS 0x00FFFFFFu
+#define A_BITS   0xFF000000u
+
+/* The first texture: SCALE_3D_CNTL's bits and the vertex colour's masks. */
+static DWORD light(const CONTEXT3D *c, const SURF *t, BOOL alpha_matters)
+{
+    const DWORD *s = c->tss[0];
+    DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca, aa, r = S3_TEXTURE, aop = s[D3DTSS_ALPHAOP];
+    int col = kind(s[D3DTSS_COLOROP], s[D3DTSS_COLORARG1], s[D3DTSS_COLORARG2], &ca);
+    int al;
+
+    if (aop == ALPHA_OLD) {
+        al = t && t->alpha ? TEXEL : VERTEX;
+        aa = D3DTA_DIFFUSE;
+    } else
+        al = kind(aop, s[D3DTSS_ALPHAARG1], s[D3DTSS_ALPHAARG2], &aa);
+    if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE)
+        t = NULL;
+    argument(ca, factor, RGB_BITS);
+    argument(aa, factor, A_BITS);
+    if (!t) {
+        if (col == PRODUCT2)
+            vs.twice = 1;
+        return S3_SHADE;
+    }
+    if (al != VERTEX && !t->alpha) {    /* such a texture's alpha is 1 */
+        if (al == TEXEL)
+            ones(A_BITS);
+        al = VERTEX;
+    }
+    if (!alpha_matters)
+        al = VERTEX;
+    if (al == TEXEL && col != TEXEL)
+        ones(A_BITS);
+    if (al != VERTEX)
+        r |= S3_TEX_ALPHA;
+
+    switch (col) {
+    case TEXEL:
+        if (al != PRODUCT && !(vs.fogged))
+            return r | S3_REPLACE;
+        ones(RGB_BITS);
+        if (al == TEXEL)
+            ones(A_BITS);
+        return r | S3_MODULATE;
+    case VERTEX:
+        if (al == VERTEX)
+            return S3_SHADE;
+        vs.add = 1;             /* black texels, and the colour as the specular one */
+        zeros(RGB_BITS);
+        return r | S3_MODULATE;
+    case SUM:
+        vs.add = 1;
+        ones(RGB_BITS);
+        return r | S3_MODULATE;
+    case DECAL:
+        return S3_TEXTURE | S3_TEX_ALPHA | S3_DECAL;
+    case PRODUCT2:
+        vs.twice = 1;
+    }
+    return r | S3_MODULATE;
+}
+
+static SURF *texture(const CONTEXT3D *c, int stage)
+{
+    DWORD h = c->tss[stage][D3DTSS_TEXTUREMAP];
+    SURF *t = h ? find_surf(c->dd, c->pid, h) : NULL;
+    return t && t->chip ? t : NULL;
+}
+
+/* the registers of a texture, or two */
+static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
+{
+    const DWORD *s = c->tss[0], *s2 = c->tss[1];
+    DWORD cntl = 0, mip = s[D3DTSS_MIPFILTER], low, size;
+    BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
+
+    *widths |= (DWORD)t->chip << 28;
+    if (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
+        *r3 |= S3_MAG_LINEAR;
+    low = (DWORD)(t->size - (t->levels - 1));
+    if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP)
+        cntl |= TC_CLAMP_S;
+    if (s[D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP)
+        cntl |= TC_CLAMP_T;
+    size = t->lw | (DWORD)t->size << 4 | (DWORD)t->lh << 8;
+
+    if (t2) {
+        DWORD low2 = (DWORD)(t2->size - (t2->close - 1)), op = s2[D3DTSS_COLOROP];
+        if (low2 > low)         /* one field for both */
+            low = low2;
+        *widths |= (DWORD)t2->chip << 4;
+        size |= (DWORD)t2->lw << 16 | (DWORD)t2->size << 20 | (DWORD)t2->lh << 24;
+        cntl |= TC_COMPOSITE | (op == D3DTOP_ADD ? TC_COMBINE(2) :
+                                op == D3DTOP_BLENDTEXTUREALPHA ? TC_C_ALPHA : TC_COMBINE(1));
+        if (s2[D3DTSS_MINFILTER] >= D3DTFN_LINEAR)
+            cntl |= TC_C_MIN_LINEAR;
+        if (s2[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
+            cntl |= TC_C_MAG_LINEAR;
+        if (s2[D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP)
+            cntl |= TC_C_CLAMP_S;
+        if (s2[D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP)
+            cntl |= TC_C_CLAMP_T;
+        if (vs.how & V_TEXTURE2)
+            cntl |= TC_SECOND_STW;
+        set(TEX2, t2->ofs[0]);
+    }
+    if (low > t->size)
+        low = t->size;
+    size |= low << 12;
+    if (mip <= D3DTFP_NONE || low == t->size) {
+        *r3 |= S3_NO_MIPS | S3_MIN(lin ? 2 : 0);
+        set(TEXOFS + t->size, t->ofs[0]);
+    } else {
+        *r3 |= S3_MIN((lin ? 2 : 0) | (mip == D3DTFP_LINEAR));
+        for (DWORD n = 0; n <= t->size - low; n++)
+            set(TEXOFS + t->size - (int)n, t->ofs[n]);
+    }
+    set(TEXSIZE, size);
+
+    if (c->rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
+        set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
+        set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 7 ? 0xFF : 0xFFFF);
+        set(KEY, 2u << 24 | 5);         /* texels equal to it are not drawn */
+    } else
+        set(KEY, 0);
+    return cntl;
+}
+
+static int uv_offset(int n)
+{
+    int o = 16 + (fvf & D3DFVF_DIFFUSE ? 4 : 0) + (fvf & D3DFVF_SPECULAR ? 4 : 0) + (fvf & D3DFVF_RESERVED1 ? 4 : 0);
+    static const BYTE size[4] = { 8, 12, 16, 4 };
+    int sets = (int)(fvf >> 8 & 15);
+    if (!sets)
+        return 0;
+    if (n >= sets)
+        n = 0;
+    for (int i = 0; i < n; i++)
+        o += size[fvf >> (16 + 2 * i) & 3];
+    return o;
+}
+
+/* brings the registers and vs up to the states; FALSE: no target */
+static BOOL prepare(CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
+    const DDPIXELFORMAT *pf;
+    DWORD widths, r3, zc = 0, at, cntl = 0, ofs;
+    int x0, y0, x1, y1;
+    BOOL blend, fog, atest;
+    SURF *t, *t2 = NULL;
+
+    if (!drawable(c->rt))
+        return FALSE;
+    if (!in_3d) {
+        in_3d = 1;
+        known = 0;
+    }
+    owner = c;
+    g = c->rt->lpGbl;
+    pf = format_of(c->rt);
+    ofs = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8);
+    if (!ofs)
+        return FALSE;
+    set(DST, ofs);
+    widths = target_format(pf);
+    widths |= widths << 8 | widths << 16;
+
+    x0 = c->vx > 0 ? c->vx : 0;
+    y0 = c->vy > 0 ? c->vy : 0;
+    x1 = c->vx + c->vw < g->wWidth ? c->vx + c->vw : g->wWidth;
+    y1 = c->vy + c->vh < g->wHeight ? c->vy + c->vh : g->wHeight;
+    vs.nothing = x0 >= x1 || y0 >= y1;
+    set(SC_X, (DWORD)(x1 - 1) << 16 | (DWORD)x0);
+    set(SC_Y, (DWORD)(y1 - 1) << 16 | (DWORD)y0);
+    set(SRC, 5 << 8 | 5);               /* colours from the 3D pipe */
+    set(MIX, 7 << 16 | 7);
+    set(DIRS, 3);
+
+    vs.how = 0;
+    vs.xor = vs.or = 0;
+    vs.and = 0xFFFFFFFF;
+    vs.twice = vs.add = vs.fogged = 0;
+    vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
+    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
+    vs.affine = !rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE];
+    vs.fog = rs[D3DRENDERSTATE_FOGCOLOR];
+    vs.ocolor = fvf & D3DFVF_DIFFUSE ? 16 : 0;
+    vs.ospecular = fvf & D3DFVF_SPECULAR ? fvf & D3DFVF_DIFFUSE ? 20 : 16 : 0;
+
+    if (z && rs[D3DRENDERSTATE_ZENABLE] && (ofs = place(z->fpVidMem, (DWORD)z->lPitch, 2)) != 0) {
+        set(ZBUF, ofs);
+        zc = 1 | test(rs[D3DRENDERSTATE_ZFUNC]) << 4 | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1u << 8 : 0);
+        vs.how |= V_Z;
+    }
+    set(ZCNTL, zc);
+
+    blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] != 0;
+    atest = rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
+    fog = rs[D3DRENDERSTATE_FOGENABLE] && vs.ospecular;
+    vs.specular = rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular;
+    vs.fogged = fog && blend;           /* the chip fogs or blends */
+
+    t = texture(c, 0);
+    if (t && !(fvf >> 8 & 15))
+        t = NULL;
+    r3 = light(c, t, blend || atest);
+    if (r3 & S3_TEXTURE && !(r3 & (S3_SHADE & ~S3_TEXTURE))) {
+        DWORD op = c->tss[1][D3DTSS_COLOROP];
+        DWORD n = c->tss[0][D3DTSS_TEXCOORDINDEX] & 0xFFFF, n2 = c->tss[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+        vs.how |= V_TEXTURE;
+        vs.ouv = uv_offset((int)n);
+        if (op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA)
+            t2 = texture(c, 1);
+        if (t2) {
+            vs.ouv2 = uv_offset((int)n2);
+            if (vs.ouv2 != vs.ouv)
+                vs.how |= V_TEXTURE2;
+            if (op == D3DTOP_ADD && (r3 & S3_LIGHT) == S3_REPLACE)
+                ones(RGB_BITS);         /* this one always takes the vertex's colour */
+        }
+        cntl = textures(c, t, t2, &r3, &widths);
+    } else
+        set(KEY, 0);
+    if (r3 & S3_TEXTURE)
+        r3 |= S3_EXPAND;
+
+    if (blend) {
+        DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
+        s = s < 14 ? s : 2;
+        d = s >= 12 ? s : d < 14 ? d : 1;       /* 12 and 13 name both factors */
+        r3 |= S3_BLEND | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
+    } else if (fog)
+        r3 |= S3_FOG;
+    if (rs[D3DRENDERSTATE_DITHERENABLE])
+        r3 |= S3_DITHER | S3_DITHER_TABLE;
+    set(SCALE3D, r3);
+    set(WIDTHS, widths);
+
+    if (vs.twice || vs.add || vs.fogged)
+        vs.how |= V_MIXED;
+    at = AT_OUR_ALPHA | 4u << 8;
+    if (atest)
+        at |= AT_ENABLE | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 4 | (rs[D3DRENDERSTATE_ALPHAREF] & 255) << 16;
+    if (vs.specular || vs.add || vs.fogged) {
+        at |= AT_SPECULAR;
+        vs.how |= V_SPECULAR;
+    }
+    set(ALPHA, at);
+    if (fog && !blend) {
+        vs.how |= V_SPECULAR;
+        set(FOG, vs.fog);
+    }
+    vs.from = vs.how & V_TEXTURE ? 0 : vs.how & V_SPECULAR ? 3 : vs.how & V_Z ? 4 : 5;
+    if (texels_changed) {
+        need(1);
+        put(R_TEX_CNTL, cntl | TC_FLUSH);
+        known &= ~(1u << TEXCNTL);
+        texels_changed = 0;
+    }
+    set(TEXCNTL, cntl);
+    if (!vs.flat)
+        set(SETUP, 0);
+    return TRUE;
+}
+
+/* ---------------------------------------------------------- triangles */
+
+typedef struct { float x, y, z, rhw; } TLV;
+
+static const BYTE *slot[3];     /* the vertices in the chip */
+static float sx[3], sy[3];      /* and where they are */
+
+static inline void forget(void) { slot[0] = slot[1] = slot[2] = NULL; }
+
+/* Adding this leaves x * 4 in the low 16 bits of the float: the chip's
+ * format. The chip's pixels have their centres between the whole numbers,
+ * those of Direct3D on them. ATI's driver does not add the half pixel in
+ * full-screen mode and neither do we: programs draw their 2D parts at whole
+ * coordinates, and texels stay on pixels this way. */
+#define SNAP 3145728.0f
+
+static inline DWORD bits(float f)
+{
+    union { float f; DWORD d; } u = { f };
+    return u.d;
+}
+
+static DWORD add_rgb(DWORD a, DWORD b)
+{
+    DWORD r = 0;
+    for (int i = 0; i < 24; i += 8) {
+        DWORD v = (a >> i & 255) + (b >> i & 255);
+        r |= (v > 255 ? 255 : v) << i;
+    }
+    return r;
+}
+static DWORD mul_rgb(DWORD a, DWORD f)
+{
+    f += f >> 7;
+    return ((a & 0xFF00FF) * f >> 8 & 0xFF00FF) | ((a & 0xFF00) * f >> 8 & 0xFF00);
+}
+
+/* what the chip cannot do: colours above 1, a sum with the texture, fog
+ * together with blending */
+static DWORD colours(const BYTE *v, DWORD *specular)
+{
+    DWORD d = vs.ocolor ? *(const DWORD *)(v + vs.ocolor) : 0xFFFFFFFF;
+    DWORD s = vs.ospecular ? *(const DWORD *)(v + vs.ospecular) : A_BITS;
+    DWORD f = s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
+
+    if (vs.twice)
+        d = (d & A_BITS) | add_rgb(d, d);
+    c = ((d ^ vs.xor) & vs.and) | vs.or;
+    if (vs.add)
+        sum = add_rgb(sum, d);
+    if (vs.fogged) {
+        c = (c & A_BITS) | mul_rgb(c, f);
+        sum = add_rgb(mul_rgb(sum, f), mul_rgb(vs.fog, 255 - f));
+    }
+    *specular = sum | (s & A_BITS);
+    return c;
+}
+
+static inline void send_vertex(int n, const BYTE *v)
+{
+    const TLV *p = (const TLV *)v;
+    volatile DWORD *r = regs + R_VERTEX(n) / 4;
+    DWORD how = vs.how, color, special = 0;
+
+    if (bm) {                       /* one packet with the registers from vs.from on */
+        *out = (DWORD)(6 - vs.from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + vs.from);
+        r = out + 1 - vs.from;
+        out += 8 - vs.from;
+    }
+
+    if (how & V_TEXTURE) {
+        r[0] = *(const DWORD *)(v + vs.ouv);
+        r[1] = *(const DWORD *)(v + vs.ouv + 4);
+        r[2] = vs.affine ? 0x3F800000 : bits(p->rhw);
+        if (how & V_TEXTURE2) {
+            static const WORD second[3] = { R_VERTEX2_1, R_VERTEX2_2, R_VERTEX2_3 };
+            volatile DWORD *q = regs + second[n] / 4;
+            if (bm) {
+                *out = 2u << 16 | INDEX(second[n]);
+                q = out + 1;
+                out += 4;
+            }
+            q[0] = *(const DWORD *)(v + vs.ouv2);
+            q[1] = *(const DWORD *)(v + vs.ouv2 + 4);
+            q[2] = vs.affine ? 0x3F800000 : bits(p->rhw);
+        }
+    }
+    if (how & V_MIXED)
+        color = colours(v, &special);
+    else {
+        color = vs.ocolor ? *(const DWORD *)(v + vs.ocolor) : 0xFFFFFFFF;
+        color = ((color ^ vs.xor) & vs.and) | vs.or;
+        if (how & V_SPECULAR)
+            special = *(const DWORD *)(v + vs.ospecular);
+    }
+    if (how & V_SPECULAR || vs.from < 3)
+        r[3] = special;
+    if (how & V_Z) {
+        /* 1 + z has z in its 23 low bits; the register wants 32 */
+        DWORD z = bits(p->z * (65535.0f / 65536.0f) + 1.0f);
+        r[4] = z >> 23 == 127 ? z << 9 : (LONG)bits(p->z) < 0 ? 0 : 0xFFFF0000;
+    } else if (vs.from < 4)
+        r[4] = 0;
+    r[5] = color;
+    r[6] = bits(sx[n]) << 16 | (bits(sy[n]) & 0xFFFF);
+}
+
+#define PER_VERTEX 10
+
+static void triangle(const BYTE *a, const BYTE *b, const BYTE *c)
+{
+    float ax = ((const TLV *)a)->x + SNAP, ay = ((const TLV *)a)->y + SNAP;
+    float bx = ((const TLV *)b)->x + SNAP, by = ((const TLV *)b)->y + SNAP;
+    float cx = ((const TLV *)c)->x + SNAP, cy = ((const TLV *)c)->y + SNAP;
+    float area = (ax - cx) * (by - cy) - (ay - cy) * (bx - cx);     /* positive: clockwise */
+    int na, nb, nc;
+
+    if (area == 0.0f || (vs.cull && (area > 0.0f) == (vs.cull == 1)))
+        return;
+    /* those already there, and the rest into the free slots */
+    na = slot[0] == a ? 0 : slot[1] == a ? 1 : slot[2] == a ? 2 : -1;
+    nb = slot[0] == b ? 0 : slot[1] == b ? 1 : slot[2] == b ? 2 : -1;
+    nc = slot[0] == c ? 0 : slot[1] == c ? 1 : slot[2] == c ? 2 : -1;
+    need(3 * PER_VERTEX + 2);
+#define PUT(n, o1, o2, v, vx, vy) \
+    if (n < 0) { \
+        n = o1 != 0 && o2 != 0 ? 0 : o1 != 1 && o2 != 1 ? 1 : 2; \
+        slot[n] = v; sx[n] = vx; sy[n] = vy; \
+        send_vertex(n, v); \
+    }
+    PUT(na, nb, nc, a, ax, ay)
+    PUT(nb, na, nc, b, bx, by)
+    PUT(nc, na, nb, c, cx, cy)
+#undef PUT
+    if (vs.flat)
+        set(SETUP, (DWORD)(na + 1) << 3);
+    /* its sign goes by the order in the slots */
+    if (nb != (na == 2 ? 0 : na + 1))
+        area = -area;
+    put(R_ONE_OVER_AREA_UC, bits(1.0f / area));
+}
+
+/* Lines and points are thin rectangles. */
+static BYTE corner[4][128];
+
+static void rectangle(const BYTE *a, const BYTE *b, float dx, float dy)
+{
+    DWORD cull = vs.cull;
+    for (int i = 0; i < 4; i++) {
+        TLV *p = (TLV *)corner[i];
+        memcpy(p, i < 2 ? a : b, stride);
+        p->x += i == 1 || i == 2 ? dx : -dx;
+        p->y += i == 1 || i == 2 ? dy : -dy;
+    }
+    forget();
+    vs.cull = 0;
+    triangle(corner[0], corner[1], corner[2]);
+    triangle(corner[0], corner[2], corner[3]);
+    vs.cull = cull;
+    forget();
+}
+
+static void line(const BYTE *a, const BYTE *b)
+{
+    const TLV *p = (const TLV *)a, *q = (const TLV *)b;
+    float w = q->x - p->x, h = q->y - p->y;
+    if ((w < 0 ? -w : w) >= (h < 0 ? -h : h))
+        rectangle(a, b, 0, 0.5f);
+    else
+        rectangle(a, b, 0.5f, 0);
+}
+
+static void point(const BYTE *a)
+{
+    TLV *p = (TLV *)corner[0], *q = (TLV *)corner[1];
+    static BYTE left[128], right[128];
+    memcpy(left, a, stride);
+    memcpy(right, a, stride);
+    p = (TLV *)left;
+    q = (TLV *)right;
+    p->x -= 0.5f;
+    q->x += 0.5f;
+    rectangle(left, right, 0, 0.5f);
+}
+
+static DWORD fill_mode;
+
+/* The same for the common states with the bus master, compiled once for each
+ * set of registers that a vertex has: V_TEXTURE, V_SPECULAR and V_Z are
+ * constants in each copy. On a Pentium MMX the driver's own instructions are
+ * what limits small triangles.
+ *
+ * All that the FPU does comes first; the division for the area then runs
+ * beside the integer instructions that write the vertices. */
+#define ALWAYS static inline __attribute__((always_inline))
+typedef float __attribute__((may_alias)) FLOAT_BITS;
+typedef union { float f; LONG i; } WORDS;
+
+/* the z are named so that the compiler has them done before */
+ALWAYS void start_division(float *area, const WORDS *z0, const WORDS *z1, const WORDS *z2, DWORD how)
+{
+    if (how & V_Z)
+        __asm__ volatile("" : : "m"(z0->f), "m"(z1->f), "m"(z2->f) : "memory");
+    __asm__ volatile("fld1\n\tfdivp %%st, %%st(1)" : "=t"(*area) : "0"(*area) : "memory");
+}
+
+/* the FPU's part of a vertex */
+ALWAYS void place_vertex(const BYTE *v, WORDS *x, WORDS *y, WORDS *z, DWORD how)
+{
+    const TLV *p = (const TLV *)v;
+    x->f = p->x + SNAP;
+    y->f = p->y + SNAP;
+    if (how & V_Z)
+        z->f = p->z * (65535.0f / 65536.0f) + 1.0f;
+}
+
+ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, WORDS x, WORDS y, WORDS z, DWORD how)
+{
+    const int from = how & V_TEXTURE ? 0 : how & V_SPECULAR ? 3 : how & V_Z ? 4 : 5;
+    DWORD *r = o + 1 - from;
+
+    *o = (DWORD)(6 - from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + from);
+    if (how & V_TEXTURE) {
+        const DWORD *t = (const DWORD *)(v + vs.ouv);
+        r[0] = t[0];
+        r[1] = t[1];
+        r[2] = ((const DWORD *)v)[3];
+    }
+    if (how & V_SPECULAR)
+        r[3] = *(const DWORD *)(v + vs.ospecular);
+    else if (from < 3)
+        r[3] = 0;
+    if (how & V_Z)
+        r[4] = __builtin_expect(z.i >> 23 == 127, 1) ? (DWORD)z.i << 9 : z.i < 0x3F800000 ? 0 : 0xFFFF0000;
+    else if (from < 4)
+        r[4] = 0;
+    r[5] = ((*(const DWORD *)(v + vs.ocolor) ^ vs.xor) & vs.and) | vs.or;
+    r[6] = (DWORD)x.i << 16 | (y.i & 0xFFFF);
+    return o + 8 - from;
+}
+
+#define PER_TRIANGLE 13         /* registers, as need() counts: 26 dwords */
+
+/* a list: no vertex is in a slot already */
+ALWAYS void any_list(const BYTE *a, DWORD n, DWORD how)
+{
+    const DWORD size = stride, cull = vs.cull;
+    DWORD *o = out;
+
+    for (; n; n--, a += 3 * size) {
+        const BYTE *b = a + size, *c = b + size;
+        WORDS x[3], y[3], z[3], area;
+        float inverse;
+
+        place_vertex(a, &x[0], &y[0], &z[0], how);
+        place_vertex(b, &x[1], &y[1], &z[1], how);
+        place_vertex(c, &x[2], &y[2], &z[2], how);
+        area.f = (x[0].f - x[2].f) * (y[1].f - y[2].f) - (y[0].f - y[2].f) * (x[1].f - x[2].f);
+        if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
+            continue;
+        if (__builtin_expect(o + 2 * PER_TRIANGLE > out_end, 0)) {
+            out = o;
+            make_room(PER_TRIANGLE);
+            o = out;
+        }
+        inverse = area.f;
+        start_division(&inverse, &z[0], &z[1], &z[2], how);
+        o = write_vertex(o, 0, a, x[0], y[0], z[0], how);
+        o = write_vertex(o, 1, b, x[1], y[1], z[1], how);
+        o = write_vertex(o, 2, c, x[2], y[2], z[2], how);
+        o[0] = INDEX(R_ONE_OVER_AREA_UC);
+        *(FLOAT_BITS *)&o[1] = inverse;
+        o += 2;
+    }
+    out = o;
+    forget();
+}
+
+/* one of a strip, a fan or an indexed list */
+ALWAYS void any_one(const BYTE *a, const BYTE *b, const BYTE *c, DWORD how)
+{
+    const DWORD cull = vs.cull;
+    WORDS xa, ya, za, xb, yb, zb, xc, yc, zc, area;
+    float inverse;
+    int na, nb, nc;
+    DWORD *o;
+
+    place_vertex(a, &xa, &ya, &za, how);
+    place_vertex(b, &xb, &yb, &zb, how);
+    place_vertex(c, &xc, &yc, &zc, how);
+    area.f = (xa.f - xc.f) * (yb.f - yc.f) - (ya.f - yc.f) * (xb.f - xc.f);
+    if (!(area.i & 0x7FFFFFFF) || (cull && (area.i >= 0) == (cull == 1)))
+        return;
+    need(PER_TRIANGLE);
+    o = out;
+    na = slot[0] == a ? 0 : slot[1] == a ? 1 : slot[2] == a ? 2 : -1;
+    nb = slot[0] == b ? 0 : slot[1] == b ? 1 : slot[2] == b ? 2 : -1;
+    nc = slot[0] == c ? 0 : slot[1] == c ? 1 : slot[2] == c ? 2 : -1;
+    inverse = area.f;
+    start_division(&inverse, &za, &zb, &zc, how);
+    if (na < 0) {
+        na = nb != 0 && nc != 0 ? 0 : nb != 1 && nc != 1 ? 1 : 2;
+        slot[na] = a;
+        o = write_vertex(o, na, a, xa, ya, za, how);
+    }
+    if (nb < 0) {
+        nb = na != 0 && nc != 0 ? 0 : na != 1 && nc != 1 ? 1 : 2;
+        slot[nb] = b;
+        o = write_vertex(o, nb, b, xb, yb, zb, how);
+    }
+    if (nc < 0) {
+        nc = 3 - na - nb;
+        slot[nc] = c;
+        o = write_vertex(o, nc, c, xc, yc, zc, how);
+    }
+    o[0] = INDEX(R_ONE_OVER_AREA_UC);
+    *(FLOAT_BITS *)&o[1] = inverse;
+    if (nb != (na == 2 ? 0 : na + 1))
+        o[1] ^= 0x80000000;
+    out = o + 2;
+}
+
+#define COPY(how) \
+    static void list_##how(const BYTE *a, DWORD n) { any_list(a, n, how); } \
+    static void one_##how(const BYTE *a, const BYTE *b, const BYTE *c) { any_one(a, b, c, how); }
+COPY(0) COPY(1) COPY(4) COPY(5) COPY(8) COPY(9) COPY(12) COPY(13)
+static const struct {
+    void (*list)(const BYTE *a, DWORD n);
+    void (*one)(const BYTE *a, const BYTE *b, const BYTE *c);
+} copies[16] = {
+    [0] = { list_0, one_0 }, [1] = { list_1, one_1 }, [4] = { list_4, one_4 }, [5] = { list_5, one_5 },
+    [8] = { list_8, one_8 }, [9] = { list_9, one_9 }, [12] = { list_12, one_12 }, [13] = { list_13, one_13 },
+};
+
+/* what the states ask for; prepare() chose the registers */
+static void (*draw_one)(const BYTE *a, const BYTE *b, const BYTE *c) = triangle;
+static void (*draw_list)(const BYTE *a, DWORD n);       /* NULL: one by one */
+
+static void choose(void)
+{
+    BOOL solid = fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT;
+    draw_one = triangle;
+    draw_list = NULL;
+    if (bm && solid && vs.how < 16 && copies[vs.how].list && vs.ocolor && !vs.flat && !vs.affine) {
+        draw_one = copies[vs.how].one;
+        draw_list = copies[vs.how].list;
+    }
+}
+
+static inline void face(const BYTE *a, const BYTE *b, const BYTE *c)
+{
+    if (__builtin_expect(fill_mode == D3DFILL_WIREFRAME || fill_mode == D3DFILL_POINT, 0)) {
+        if (vs.cull) {
+            const TLV *p = (const TLV *)a, *q = (const TLV *)b, *r = (const TLV *)c;
+            float area = (p->x - r->x) * (q->y - r->y) - (p->y - r->y) * (q->x - r->x);
+            if ((area > 0) == (vs.cull == 1))
+                return;
+        }
+        if (fill_mode == D3DFILL_POINT) {
+            point(a); point(b); point(c);
+        } else {
+            line(a, b); line(b, c); line(c, a);
+        }
+    } else
+        draw_one(a, b, c);
+}
+
+/* ----------------------------------------------------------- commands */
+
+static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
+    const DDPIXELFORMAT *pf;
+    DWORD to, zto = 0, color = p->dwFillColor, depth = 0;
+    RECT whole = { c->vx, c->vy, c->vx + c->vw, c->vy + c->vh };
+    const RECT *r = p->Rects;
+
+    if (!drawable(c->rt))
+        return;
+    g = c->rt->lpGbl;
+    pf = format_of(c->rt);
+    to = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8);
+    if (pf->dwRGBBitCount == 16)
+        color = pf->dwGBitMask == 0x7E0 ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
+                                        : (color >> 16 & 0x8000) | (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 0x1F);
+    if (z && p->dwFlags & D3DCLEAR_ZBUFFER) {
+        float v = p->dvFillDepth;
+        zto = place(z->fpVidMem, (DWORD)z->lPitch, 2);
+        depth = v <= 0 ? 0 : v >= 1 ? 0xFFFF : (DWORD)(v * 65535.0f);
+    }
+    if (in_3d)
+        leave_3d();
+    if (!n) {
+        r = &whole;
+        n = 1;
+    }
+    for (; n; n--, r++) {
+        int x0 = r->left > 0 ? r->left : 0, y0 = r->top > 0 ? r->top : 0;
+        int x1 = r->right < g->wWidth ? r->right : g->wWidth, y1 = r->bottom < g->wHeight ? r->bottom : g->wHeight;
+        if (to && p->dwFlags & D3DCLEAR_TARGET)
+            fill(to, pf->dwRGBBitCount / 8, color, x0, y0, x1 - x0, y1 - y0);
+        if (zto)
+            fill(zto, 2, depth, x0, y0, x1 - x0, y1 - y0);
+    }
+}
+
+static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
+{
+    SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
+    SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
+    LPDDRAWI_DDRAWSURFACE_LCL dl, sl;
+    RECTL r = p->rSrc;
+    int x = p->pDest.x, y = p->pDest.y;
+
+    if (!d || !s || !d->lcl || !s->lcl)
+        return;
+    dl = d->lcl;
+    sl = s->lcl;
+    while (sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
+        sl = next_level(sl);
+    engine_wait();                      /* it may still draw with the old texels */
+    for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
+        LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
+        DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
+        int w = r.right - r.left, h = r.bottom - r.top;
+        BYTE *to;
+        const BYTE *from;
+        if (format_of(sl)->dwRGBBitCount / 8 != bytes)
+            break;
+        if (x + w > dg->wWidth)
+            w = dg->wWidth - x;
+        if (y + h > dg->wHeight)
+            h = dg->wHeight - y;
+        if (w > 0 && h > 0) {
+            to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
+            from = (const BYTE *)sg->fpVidMem + r.top * sg->lPitch + r.left * (int)bytes;
+            if (dg->lPitch == sg->lPitch && w * (int)bytes == dg->lPitch)
+                memcpy(to, from, (DWORD)(h * dg->lPitch));
+            else
+                for (; h; h--, to += dg->lPitch, from += sg->lPitch)
+                    memcpy(to, from, (DWORD)w * bytes);
+        }
+        x >>= 1;
+        y >>= 1;
+        r.left >>= 1;
+        r.top >>= 1;
+        r.right = (r.right + 1) >> 1;
+        r.bottom = (r.bottom + 1) >> 1;
+    }
+    texels_changed = 1;
+}
+
+/* The texture states of the interfaces before DirectX 7, as the stages'. */
+static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
+{
+    DWORD *t = c->tss[0];
+    switch (rs) {
+    case D3DRENDERSTATE_TEXTUREHANDLE:
+        t[D3DTSS_TEXTUREMAP] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESS:
+        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESSU:
+        t[D3DTSS_ADDRESSU] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESSV:
+        t[D3DTSS_ADDRESSV] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREMAG:
+        t[D3DTSS_MAGFILTER] = v == D3DFILTER_LINEAR ? D3DTFG_LINEAR : D3DTFG_POINT;
+        break;
+    case D3DRENDERSTATE_TEXTUREMIN: {
+        static const BYTE min[7] = { 1, 1, 2, 1, 2, 1, 2 }, mip[7] = { 1, 1, 1, 2, 2, 3, 3 };
+        if (v > 6)
+            v = 1;
+        t[D3DTSS_MINFILTER] = min[v];
+        t[D3DTSS_MIPFILTER] = mip[v];
+        break;
+    }
+    case D3DRENDERSTATE_TEXTUREMAPBLEND: {
+        static const struct { BYTE op; WORD alpha; } blend[9] = {
+            { D3DTOP_MODULATE, ALPHA_OLD }, { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_MODULATE, ALPHA_OLD },
+            { D3DTOP_BLENDTEXTUREALPHA, D3DTOP_SELECTARG2 }, { D3DTOP_MODULATE, D3DTOP_MODULATE },
+            { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_MODULATE, D3DTOP_MODULATE },
+            { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_ADD, D3DTOP_SELECTARG2 },
+        };
+        if (v > 8)
+            v = 2;
+        t[D3DTSS_COLOROP] = blend[v].op;
+        t[D3DTSS_ALPHAOP] = blend[v].alpha;
+        t[D3DTSS_COLORARG1] = t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_COLORARG2] = t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+        c->tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+        break;
+    }
+    }
+}
+
+static PARSE_UNKNOWN parse_unknown;
+
+#define READY() \
+    if (stale || owner != c) { \
+        forget(); \
+        if (!prepare(c)) { d->ddrval = DDERR_SURFACELOST; return HANDLED; } \
+        fill_mode = c->rs[D3DRENDERSTATE_FILLMODE]; \
+        choose(); \
+        stale = FALSE; \
+    }
+#define V(i) (v + (DWORD)(i) * size)
+
+static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    const BYTE *p = (const BYTE *)d->lpDDCommands->lpGbl->fpVidMem + d->dwCommandOffset, *start = p;
+    const BYTE *end = p + d->dwCommandLength, *v;
+    const DWORD size = d->dwVertexSize;
+    DWORD i, n;
+
+    if (d->dwFlags & D3DHALDP2_USERMEMVERTICES)
+        v = (const BYTE *)d->lpVertices + d->dwVertexOffset;
+    else
+        v = d->lpDDVertex ? (const BYTE *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset : NULL;
+    d->dwErrorOffset = 0;
+    d->ddrval = DD_OK;
+    if (!c) {
+        d->ddrval = CONTEXT_BAD;
+        return HANDLED;
+    }
+    if (c->rt && still_shown(c->rt->lpGbl->fpVidMem)) {
+        d->ddrval = DDERR_WASSTILLDRAWING;      /* the runtime calls again */
+        return HANDLED;
+    }
+    c->used = ++tick;
+    if (m1->reinit)
+        engine_init();
+    fvf = d->dwVertexType;
+    stride = size < sizeof corner[0] ? size : sizeof corner[0];
+    if (!bm)
+        m1->busy = 1;
+    stale = TRUE;
+
+    while (p < end) {
+        const D3DHAL_DP2COMMAND *cmd = (const D3DHAL_DP2COMMAND *)p;
+        const BYTE *q = p + sizeof *cmd;
+        const WORD *x;
+        const BYTE *w;
+        n = cmd->wPrimitiveCount;
+
+        switch (cmd->bCommand) {
+        /* ---- states */
+        case D3DDP2OP_RENDERSTATE:
+            for (i = 0; i < n; i++, q += 8) {
+                DWORD s = ((const DWORD *)q)[0], val = ((const DWORD *)q)[1];
+                if (s < STATES) {
+                    c->rs[s] = val;
+                    if (d->lpdwRStates)
+                        d->lpdwRStates[s] = val;
+                    old_state(c, s, val);
+                }
+            }
+            stale = TRUE;
+            break;
+        case D3DDP2OP_TEXTURESTAGESTATE:
+            for (i = 0; i < n; i++, q += 8) {
+                const D3DHAL_DP2TEXTURESTAGESTATE *s = (const D3DHAL_DP2TEXTURESTAGESTATE *)q;
+                if (s->wStage < 2 && s->TSState < STAGE_STATES) {
+                    DWORD *t = c->tss[s->wStage];
+                    t[s->TSState] = s->dwValue;
+                    if (s->TSState == D3DTSS_ADDRESS)
+                        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
+                }
+            }
+            stale = TRUE;
+            break;
+        case D3DDP2OP_VIEWPORTINFO: {
+            const D3DHAL_DP2VIEWPORTINFO *s = (const D3DHAL_DP2VIEWPORTINFO *)q;
+            for (i = 0; i < n; i++, s++) {
+                c->vx = (int)s->dwX;
+                c->vy = (int)s->dwY;
+                c->vw = (int)s->dwWidth;
+                c->vh = (int)s->dwHeight;
+            }
+            q = (const BYTE *)s;
+            stale = TRUE;
+            break;
+        }
+        case D3DDP2OP_SETRENDERTARGET: {
+            const D3DHAL_DP2SETRENDERTARGET *s = (const D3DHAL_DP2SETRENDERTARGET *)q;
+            for (i = 0; i < n; i++, s++) {
+                SURF *t = find_surf(c->dd, c->pid, s->hRenderTarget);
+                SURF *z = s->hZBuffer ? find_surf(c->dd, c->pid, s->hZBuffer) : NULL;
+                c->rt = t ? t->lcl : NULL;
+                c->zb = z ? z->lcl : NULL;
+            }
+            q = (const BYTE *)s;
+            stale = TRUE;
+            break;
+        }
+        case D3DDP2OP_WINFO:
+        case D3DDP2OP_ZRANGE:
+        case D3DDP2OP_SETPRIORITY:
+        case D3DDP2OP_SETTEXLOD:
+        case D3DDP2OP_UPDATEPALETTE:
+            q += n * 8;
+            break;
+        case D3DDP2OP_SETPALETTE:
+            q += n * sizeof(D3DHAL_DP2SETPALETTE);
+            break;
+        case D3DDP2OP_CLEAR:
+            clear(c, (const D3DHAL_DP2CLEAR *)q, n);
+            q += 16 + n * sizeof(RECT);
+            stale = TRUE;
+            break;
+        case D3DDP2OP_TEXBLT:
+            for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2TEXBLT))
+                load_texture(c, (const D3DHAL_DP2TEXBLT *)q);
+            if (!bm)
+                m1->busy = 1;
+            stale = TRUE;
+            break;
+
+        /* ---- points and lines */
+        case D3DDP2OP_POINTS:
+            READY()
+            for (i = 0; i < n; i++, q += 4)
+                for (DWORD k = 0; k < ((const WORD *)q)[0]; k++)
+                    point(V(((const WORD *)q)[1] + k));
+            break;
+        case D3DDP2OP_LINELIST:
+            READY()
+            w = V(*(const WORD *)q);
+            for (i = 0; i < n; i++, w += 2 * size)
+                line(w, w + size);
+            q += 2;
+            break;
+        case D3DDP2OP_LINESTRIP:
+            READY()
+            w = V(*(const WORD *)q);
+            for (i = 0; i < n; i++, w += size)
+                line(w, w + size);
+            q += 2;
+            break;
+        case D3DDP2OP_INDEXEDLINELIST:
+        case D3DDP2OP_INDEXEDLINELIST2:
+            READY()
+            w = v;
+            if (cmd->bCommand == D3DDP2OP_INDEXEDLINELIST2) {
+                w = V(*(const WORD *)q);
+                q += 2;
+            }
+            for (i = 0, x = (const WORD *)q; i < n; i++, x += 2)
+                line(w + x[0] * size, w + x[1] * size);
+            q = (const BYTE *)x;
+            break;
+        case D3DDP2OP_INDEXEDLINESTRIP:
+            READY()
+            w = V(*(const WORD *)q);
+            for (i = 0, x = (const WORD *)(q + 2); i < n; i++, x++)
+                line(w + x[0] * size, w + x[1] * size);
+            q = (const BYTE *)(x + 1);
+            break;
+        case D3DDP2OP_LINELIST_IMM:
+            READY()
+            w = (const BYTE *)((DWORD)(q + 3) & ~3u);
+            for (i = 0; i < n; i++, w += 2 * size)
+                line(w, w + size);
+            q = w;
+            break;
+
+        /* ---- triangles */
+        case D3DDP2OP_TRIANGLELIST:
+            READY()
+            w = V(*(const WORD *)q);
+            if (!vs.nothing && draw_list)
+                draw_list(w, n);
+            else if (!vs.nothing)
+                for (i = 0; i < n; i++, w += 3 * size)
+                    face(w, w + size, w + 2 * size);
+            q += 2;
+            break;
+        case D3DDP2OP_TRIANGLESTRIP:
+            READY()
+            w = V(*(const WORD *)q);
+            if (!vs.nothing)
+                for (i = 0; i < n; i++, w += size) {
+                    if (i & 1)
+                        face(w, w + 2 * size, w + size);
+                    else
+                        face(w, w + size, w + 2 * size);
+                }
+            q += 2;
+            break;
+        case D3DDP2OP_TRIANGLEFAN:
+            READY()
+            w = V(*(const WORD *)q);
+            if (!vs.nothing)
+                for (i = 1; i <= n; i++)
+                    face(w + i * size, w + (i + 1) * size, w);
+            q += 2;
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLELIST:
+            READY()
+            x = (const WORD *)q;
+            for (i = 0; i < n; i++, x += 4)
+                face(V(x[0]), V(x[1]), V(x[2]));
+            q = (const BYTE *)x;
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLELIST2:
+            READY()
+            w = V(*(const WORD *)q);
+            x = (const WORD *)(q + 2);
+            for (i = 0; i < n; i++, x += 3)
+                face(w + x[0] * size, w + x[1] * size, w + x[2] * size);
+            q = (const BYTE *)x;
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLESTRIP:
+            READY()
+            w = V(*(const WORD *)q);
+            x = (const WORD *)(q + 2);
+            for (i = 0; i < n; i++, x++) {
+                if (i & 1)
+                    face(w + x[0] * size, w + x[2] * size, w + x[1] * size);
+                else
+                    face(w + x[0] * size, w + x[1] * size, w + x[2] * size);
+            }
+            q = (const BYTE *)(x + 2);
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLEFAN:
+            READY()
+            w = V(*(const WORD *)q);
+            x = (const WORD *)(q + 2);
+            for (i = 1; i <= n; i++)
+                face(w + x[i] * size, w + x[i + 1] * size, w + x[0] * size);
+            q = (const BYTE *)(x + n + 2);
+            break;
+        case D3DDP2OP_TRIANGLEFAN_IMM:
+            READY()
+            w = (const BYTE *)((DWORD)(q + 4 + 3) & ~3u);
+            for (i = 1; i <= n; i++)
+                face(w + i * size, w + (i + 1) * size, w);
+            q = w + (n + 2) * size;
+            break;
+
+        default: {
+            void *next = NULL;
+            HRESULT hr = parse_unknown ? parse_unknown((void *)p, &next) : COMMAND_UNPARSED;
+            if (FAILED(hr) || !next) {
+                d->dwErrorOffset = (DWORD)(p - start);
+                d->ddrval = FAILED(hr) ? hr : COMMAND_UNPARSED;
+                return HANDLED;
+            }
+            q = next;
+        }
+        }
+        p = q;
+    }
+    return HANDLED;
+}
+
+static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+{
+    DWORD r = draw(d);
+    submit();
+    return r;
+}
+
+static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATEDATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    const DWORD ops = 1u << D3DTOP_DISABLE | 1u << D3DTOP_SELECTARG1 | 1u << D3DTOP_SELECTARG2 | 1u << D3DTOP_MODULATE |
+                      1u << D3DTOP_MODULATE2X | 1u << D3DTOP_ADD | 1u << D3DTOP_BLENDTEXTUREALPHA;
+    d->ddrval = DD_OK;
+    d->dwNumPasses = 1;
+    for (int s = 0; c && s < 2; s++) {
+        DWORD op = c->tss[s][D3DTSS_COLOROP];
+        if (op == D3DTOP_DISABLE)
+            break;
+        if (op > 31 || !(ops >> op & 1)) {
+            d->ddrval = D3DERR_UNSUPPORTEDCOLOROPERATION;
+            d->dwNumPasses = 0;
+        }
+    }
+    return HANDLED;
+}
+
+/* --------------------------------------------------------------- caps */
+
+static DDSURFACEDESC formats[NFORMATS];
+static D3DHAL_GLOBALDRIVERDATA global;
+static D3DHAL_CALLBACKS callbacks;
+
+static void prim_caps(D3DPRIMCAPS *p)
+{
+    p->dwSize = sizeof *p;
+    p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
+    p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX;
+    p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
+    p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
+                        D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
+                        D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
+    p->dwDestBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                         D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                         D3DPBLENDCAPS_INVDESTALPHA;
+    p->dwShadeCaps = D3DPSHADECAPS_COLORFLATRGB | D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARFLATRGB |
+                     D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_ALPHAFLATBLEND | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
+                     D3DPSHADECAPS_FOGFLAT | D3DPSHADECAPS_FOGGOURAUD;
+    p->dwTextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_POW2 | D3DPTEXTURECAPS_ALPHA |
+                       D3DPTEXTURECAPS_TRANSPARENCY;
+    p->dwTextureFilterCaps =
+        D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR |
+        D3DPTFILTERCAPS_LINEARMIPNEAREST | D3DPTFILTERCAPS_LINEARMIPLINEAR | D3DPTFILTERCAPS_MINFPOINT |
+        D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFPOINT |
+        D3DPTFILTERCAPS_MAGFLINEAR;
+    p->dwTextureBlendCaps = D3DPTBLENDCAPS_DECAL | D3DPTBLENDCAPS_MODULATE | D3DPTBLENDCAPS_DECALALPHA |
+                            D3DPTBLENDCAPS_MODULATEALPHA | D3DPTBLENDCAPS_COPY | D3DPTBLENDCAPS_ADD;
+    p->dwTextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_INDEPENDENTUV;
+}
+
+static void answer(LPDDHAL_GETDRIVERINFODATA d, const void *data, DWORD size)
+{
+    d->dwActualSize = size;
+    memcpy(d->lpvData, data, size < d->dwExpectedSize ? size : d->dwExpectedSize);
+    d->ddRVal = DD_OK;
+}
+
+static BOOL is(const GUID *a, const GUID *b)
+{
+    const DWORD *x = (const DWORD *)a, *y = (const DWORD *)b;
+    return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
+}
+
+static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
+{
+    d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
+    if (is(&d->guidInfo, &GUID_D3DCallbacks3)) {
+        D3DHAL_CALLBACKS3 c = { .dwSize = sizeof c, .dwFlags = CB3_VALIDATE | CB3_DRAWPRIMITIVES2,
+                                .ValidateTextureStageState = ValidateTextureStageState, .DrawPrimitives2 = DrawPrimitives2 };
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
+        DDHAL_DDMISCELLANEOUS2CALLBACKS c = { .dwSize = sizeof c, .dwFlags = MISC2_CREATESURFACEEX | MISC2_DESTROYDDLOCAL,
+                                              .CreateSurfaceEx = CreateSurfaceEx, .DestroyDDLocal = DestroyDDLocal };
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_D3DExtendedCaps)) {
+        D3DHAL_D3DEXTENDEDCAPS c;
+        memset(&c, 0, sizeof c);
+        c.dwSize = sizeof c;
+        c.dwMinTextureWidth = c.dwMinTextureHeight = 1;
+        c.dwMaxTextureWidth = c.dwMaxTextureHeight = 1024;
+        /* the scissors cut off what lies outside of the viewport */
+        c.dvGuardBandLeft = c.dvGuardBandTop = -2048.0f;
+        c.dvGuardBandRight = c.dvGuardBandBottom = 2047.0f;
+        c.dwFVFCaps = 2;
+        c.dwTextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                            D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_BLENDTEXTUREALPHA;
+        c.wMaxTextureBlendStages = c.wMaxSimultaneousTextures = 2;
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_ZPixelFormats)) {
+        struct { DWORD n; DDPIXELFORMAT f; } z;
+        memset(&z, 0, sizeof z);
+        z.n = 1;
+        z.f.dwSize = sizeof z.f;
+        z.f.dwFlags = DDPF_ZBUFFER;
+        z.f.dwZBufferBitDepth = 16;
+        z.f.dwZBitMask = 0xFFFF;
+        answer(d, &z, sizeof z);
+    } else if (is(&d->guidInfo, &GUID_D3DParseUnknownCommandCallback)) {
+        parse_unknown = (PARSE_UNKNOWN)d->lpvData;
+        d->ddRVal = DD_OK;
+    }
+    return HANDLED;
+}
+
+void d3d_init(M1CB32 *cb)
+{
+    in_3d = 0;
+    owner = NULL;
+    texels_changed = 1;
+    for (DWORD i = 0; i < NFORMATS; i++) {
+        const FORMAT *f = &texture_formats[i];
+        DDSURFACEDESC *s = &formats[i];
+        s->dwSize = sizeof *s;
+        s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
+        s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+        s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0);
+        s->ddpfPixelFormat.dwRGBBitCount = f->bits;
+        s->ddpfPixelFormat.dwRBitMask = f->r;
+        s->ddpfPixelFormat.dwGBitMask = f->g;
+        s->ddpfPixelFormat.dwBBitMask = f->b;
+        s->ddpfPixelFormat.dwRGBAlphaBitMask = f->a;
+    }
+    global.dwSize = sizeof global;
+    global.hwCaps.dwSize = sizeof global.hwCaps;
+    global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
+                            D3DDD_DEVICEZBUFFERBITDEPTH;
+    global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
+    global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
+                              D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX | D3DDEVCAPS_DRAWPRIMITIVES2 |
+                              D3DDEVCAPS_DRAWPRIMITIVES2EX | D3DDEVCAPS_HWRASTERIZATION;
+    prim_caps(&global.hwCaps.dpcLineCaps);
+    prim_caps(&global.hwCaps.dpcTriCaps);
+    global.hwCaps.dwDeviceRenderBitDepth = DDBD_16 | DDBD_32;
+    global.hwCaps.dwDeviceZBufferBitDepth = DDBD_16;
+    global.dwNumTextureFormats = NFORMATS;
+    global.lpTextureFormats = formats;
+    callbacks.dwSize = sizeof callbacks;
+    callbacks.ContextCreate = ContextCreate;
+    callbacks.ContextDestroy = ContextDestroy;
+    callbacks.ContextDestroyAll = ContextDestroyAll;
+    cb->GetDriverInfo = (DWORD)GetDriverInfo;
+    cb->d3d_global = (DWORD)&global;
+    cb->d3d_callbacks = (DWORD)&callbacks;
+}

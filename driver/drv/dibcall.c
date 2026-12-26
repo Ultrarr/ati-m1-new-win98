@@ -38,18 +38,38 @@ THE SOFTWARE.
 
 #pragma code_seg( _TEXT )
 
+/* in one access: the compiler splits a DWORD into two */
+static void WriteReg( BYTE FAR *reg, DWORD v )
+{
+    _asm {
+        les     bx, reg
+        mov     eax, v
+        mov     es:[bx], eax
+    }
+}
+
 /* Only the 32-bit half starts the engine, and says so in m1->busy. */
 void FAR WaitEngine( void )
 {
     BYTE FAR *regs;
     long    n;
+    DWORD   at;
 
     if( !m1->busy )
         return;
     regs = (BYTE FAR *)MAKELP( (WORD)m1->regs_sel, (WORD)m1->regs_lin & 0xFFF );
     for( n = 0; n < 2000000l; n++ )
-        if( !*(volatile WORD FAR *)(regs + R_FIFO_STAT) && !(*(volatile BYTE FAR *)(regs + R_GUI_STAT) & 1) )
-            break;
+        if( !*(volatile WORD FAR *)(regs + R_FIFO_STAT) && !(*(volatile BYTE FAR *)(regs + R_GUI_STAT) & 1) ) {
+            /* stopped too early? See hal/atim1bm.c. */
+            if( !m1->bm_tail )
+                break;
+            at = *(volatile DWORD FAR *)(regs + R_BM_GUI_TABLE) & ~15ul;
+            if( at == m1->bm_tail )
+                break;
+            WriteReg( regs + R_BM_GUI_TABLE_CMD, at );
+            WriteReg( regs + R_SRC_CNTL, SRC_BM_TO_REGS );
+            WriteReg( regs + R_DST_HEIGHT_WIDTH, 0 );
+        }
     m1->busy = 0;
 }
 
