@@ -177,6 +177,8 @@ DWORD __stdcall pre_hires_to_vga(REGS *r)
     for (n = 0; n < 2000000l && ((reg(R_FIFO_STAT) & 0xFFFF) || (reg(R_GUI_STAT) & 1)); n++)
         ;
     info->busy = 0;
+    info->owner = OWNER_NONE;
+    info->bm_tail = 0;
     info->reinit = 1;
     return 0;
 }

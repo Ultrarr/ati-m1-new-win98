@@ -41,6 +41,7 @@ THE SOFTWARE.
 
 WORD wScreenX       = 0;
 WORD wScreenY       = 0;
+WORD wScreenPitch   = 0;
 WORD BitBltDevProc  = 0;
 WORD wPDeviceFlags  = 0;
 
@@ -348,6 +349,9 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
     if( m->ati ? !SetATIMode( m ) : VBESetMode( m->vbe | 0x4000 ) != 0x004F )
         return( 0 );
     m1->busy   = 0;
+    m1->owner  = OWNER_NONE;
+    m1->bm_tail = 0;
+    wScreenPitch = m->pitch / (m->bpp / 8);
     m1->reinit = 1;
     m1->width  = m->w;
     m1->height = m->h;

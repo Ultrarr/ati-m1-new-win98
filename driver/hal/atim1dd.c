@@ -41,13 +41,21 @@ static int flip_pending;        /* its vertical blank has not come yet */
 /* ------------------------------------------------------------- engine */
 
 /* The registers that no blit here changes. After a mode set, which the
- * video BIOS does, they can hold anything. */
-void engine_init(void)
+ * video BIOS does, they can hold anything, and after GDI's blits
+ * (drv/accel.c) what those need. */
+void engine_take(void)
 {
-    m1->reinit = 0;
-    wr(R_GEN_TEST_CNTL, rd(R_GEN_TEST_CNTL) | GUI_ENGINE_ENABLE);
-    bm_start();
-    agp_start();
+    if (__builtin_expect(m1->owner == OWNER_HAL && !m1->reinit, 1))
+        return;
+    engine_wait();
+    if (m1->reinit) {
+        m1->reinit = 0;
+        wr(R_GEN_TEST_CNTL, rd(R_GEN_TEST_CNTL) | GUI_ENGINE_ENABLE);
+        bm_start();
+        agp_start();
+    }
+    room = 0;
+    m1->owner = OWNER_HAL;
     in_3d = 0;
     need(14);
     put(R_CONTEXT_MASK, 0xFFFFFFFF);
@@ -268,8 +276,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
-    if (m1->reinit)
-        engine_init();
+    engine_take();
     if (in_3d)
         leave_3d();
 

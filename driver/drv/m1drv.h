@@ -9,6 +9,8 @@ extern DWORD m1_linear;                 /* its linear address */
 
 BOOL ConnectVxD(void);                  /* modes.c */
 BOOL ReadModes(void);
+extern WORD wScreenPitch;               /* pixels in a line of the screen */
+extern BOOL bSoftCursor;                /* accel.c */
 void FAR WaitEngine(void);              /* dibcall.c: until the engine is idle */
 VOID WINAPI __loadds BeginAccess(LPPDEVICE dev, WORD left, WORD top, WORD right, WORD bottom, WORD flags);
 VOID WINAPI __loadds EndAccess(LPPDEVICE dev, WORD flags);

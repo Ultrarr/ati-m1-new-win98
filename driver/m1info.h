@@ -12,6 +12,11 @@
 #define M1_AGP_HEAP  0x1000000ul    /* address space for textures in AGP memory */
 #define M1_SHADOWS   0x40000ul  /* AGP: the end of the video memory, for copies of textures */
 
+/* M1INFO.owner */
+#define OWNER_NONE   0
+#define OWNER_HAL    1          /* ATIM1DD.DLL */
+#define OWNER_GDI    2          /* ATIM1.DRV */
+
 #pragma pack(push, 1)
 typedef struct {
     WORD vbe;                   /* VBE mode number, or CX for ATI's function A002h */
@@ -40,6 +45,7 @@ typedef struct {
     DWORD fb_sel, regs_sel;     /* selectors of both, made by the 16-bit half */
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
     volatile DWORD busy;        /* the 32-bit half gave the engine work */
+    volatile DWORD owner;       /* whose values the engine's registers have */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* memory the chip fetches from; 0 pages: none */
     volatile DWORD bm_tail;     /* where the chip shall stop, physical; 0: not used */
@@ -81,7 +87,16 @@ typedef struct {
 #define R_DST_OFF_PITCH      0x500
 #define R_DST_Y_X            0x50C
 #define R_DST_HEIGHT_WIDTH   0x518
+#define R_DST_BRES_LNTH      0x520      /* starts a line */
+#define R_DST_BRES_ERR       0x524
+#define R_DST_BRES_INC       0x528
+#define R_DST_BRES_DEC       0x52C
 #define R_DST_CNTL           0x530
+#define   DST_X_DIR          0x01       /* to the right */
+#define   DST_Y_DIR          0x02       /* down */
+#define   DST_Y_MAJOR        0x04
+#define   DST_LAST_PEL       0x20
+#define   DST_FORWARD        0x23
 #define R_Z_OFF_PITCH        0x548
 #define R_Z_CNTL             0x54C
 #define R_ALPHA_TST_CNTL     0x550
@@ -94,9 +109,12 @@ typedef struct {
 #define R_SCALE_3D_CNTL      0x5FC
 #define R_BM_GUI_TABLE_CMD   0x64C
 #define R_PAT_REG0           0x680
+#define R_PAT_REG1           0x684
 #define R_PAT_CNTL           0x688
+#define   PAT_MONO_8x8       0x00000001ul
 #define R_SC_LEFT_RIGHT      0x6A8
 #define R_SC_TOP_BOTTOM      0x6B4
+#define R_DP_BKGD_CLR        0x6C0
 #define R_DP_FRGD_CLR        0x6C4
 #define R_DP_WRITE_MASK      0x6C8
 #define R_DP_PIX_WIDTH       0x6D0
