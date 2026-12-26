@@ -1,0 +1,186 @@
+/*****************************************************************************
+
+Copyright (c) 2023 Jaroslav Hensl <emulator@emulace.cz>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+*****************************************************************************/
+
+/* The 16-bit half of DirectDraw: describes the card to DDRAW and passes on
+ * the callbacks of ATIM1DD.DLL (hal/atim1dd.c). */
+
+#include "winhack.h"
+#include <gdidefs.h>
+#include <dibeng.h>
+#include "minidrv.h"
+#include "ddrawi.h"
+#include <string.h>
+#include "m1drv.h"
+
+/* In the memory of the VxD, so that DDRAW can read it at any time */
+typedef struct {
+    DDHALINFO_t                 info;
+    VIDMEM_t                    heap;
+    DDHAL_DDCALLBACKS_t         dd;
+    DDHAL_DDSURFACECALLBACKS_t  surf;
+    DDHAL_DDPALETTECALLBACKS_t  pal;
+    DDHAL_DDEXEBUFCALLBACKS_t   exe;
+    DDHALMODEINFO_t             modes[M1_MODES];
+} HALDATA;
+
+static const DD32BITDRIVERDATA_t dll = { "atim1dd.dll", "DriverInit", 0 };
+static LPDDHAL_SETINFO SetInfo = NULL;
+
+#define HAL ((HALDATA FAR *)((BYTE FAR *)m1 + M1_HAL_OFS))
+
+DWORD __loadds __far __fastcall DestroyDriver( LPDDHAL_DESTROYDRIVERDATA d )
+{
+    d->ddRVal = DD_OK;
+    SetInfo = NULL;
+    return( DDHAL_DRIVER_HANDLED );
+}
+
+#pragma code_seg( _INIT )
+
+static void SetRop( DWORD FAR *rops, BYTE rop )
+{
+    rops[rop / 32] |= 1ul << (rop % 32);
+}
+
+BOOL DDCreateDriverObject( int bReset )
+{
+    HALDATA FAR *h = HAL;
+    M1CB32 FAR  *cb = &m1->cb;
+    DWORD       used;
+    WORD        i, bytes = (WORD)m1->bpp / 8;
+
+    if( !SetInfo || !m1->width )
+        return( FALSE );
+
+    _fmemset( h, 0, sizeof( *h ) );
+    h->info.dwSize               = sizeof( h->info );
+    h->info.lpDDCallbacks        = &h->dd;
+    h->info.lpDDSurfaceCallbacks = &h->surf;
+    h->info.lpDDPaletteCallbacks = &h->pal;
+    h->info.lpDDExeBufCallbacks  = &h->exe;
+    h->info.hInstance            = cb->hInstance;
+    h->info.lpPDevice            = lpDriverPDevice;
+    h->info.dwFlags              = DDHALINFO_ISPRIMARYDISPLAY | DDHALINFO_MODEXILLEGAL;
+
+    h->info.dwModeIndex = 0xFFFFFFFFul;
+    for( i = 0; i < (WORD)m1->nmodes; i++ ) {
+        M1MODE FAR          *m = &m1->modes[i];
+        DDHALMODEINFO_t FAR *d = &h->modes[i];
+
+        d->dwWidth  = m->w;
+        d->dwHeight = m->h;
+        d->lPitch   = m->pitch;
+        d->dwBPP    = m->bpp;
+        if( m->bpp == 8 )
+            d->wFlags = DDMODEINFO_PALETTIZED;
+        else {
+            d->dwRBitMask = m->bpp == 16 ? 0xF800ul : 0xFF0000ul;
+            d->dwGBitMask = m->bpp == 16 ? 0x07E0ul : 0x00FF00ul;
+            d->dwBBitMask = m->bpp == 16 ? 0x001Ful : 0x0000FFul;
+        }
+        if( m->w == (WORD)m1->width && m->h == (WORD)m1->height && m->bpp == (WORD)m1->bpp ) {
+            LPDDPIXELFORMAT f = &h->info.vmiData.ddpfDisplay;
+
+            h->info.dwModeIndex = i;
+            f->dwSize        = sizeof( *f );
+            f->dwFlags       = DDPF_RGB | (m->bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
+            f->dwRGBBitCount = m->bpp;
+            f->dwRBitMask    = d->dwRBitMask;
+            f->dwGBitMask    = d->dwGBitMask;
+            f->dwBBitMask    = d->dwBBitMask;
+        }
+    }
+    h->info.dwNumModes = m1->nmodes;
+    h->info.lpModeInfo = h->modes;
+
+    /* the screen, and one heap in all the memory behind it */
+    used = (m1->pitch * m1->height + 4095) & ~4095ul;
+    h->info.vmiData.fpPrimary       = m1->fb_lin;
+    h->info.vmiData.dwDisplayWidth  = m1->width;
+    h->info.vmiData.dwDisplayHeight = m1->height;
+    h->info.vmiData.lDisplayPitch   = m1->pitch;
+    h->info.vmiData.dwOffscreenAlign = 8 * bytes;   /* the engine's pitch unit is 8 pixels */
+    h->info.vmiData.dwOverlayAlign   = 8 * bytes;
+    h->info.vmiData.dwTextureAlign   = 8 * bytes;
+    h->info.vmiData.dwZBufferAlign   = 8 * bytes;
+    h->info.vmiData.dwNumHeaps      = 1;
+    h->info.vmiData.pvmList         = &h->heap;
+    h->heap.dwFlags = VIDMEM_ISLINEAR;
+    h->heap.fpStart = m1->fb_lin + used;
+    h->heap.fpEnd   = m1->fb_lin + m1->vram - 1;
+
+    h->info.ddCaps.dwSize         = sizeof( h->info.ddCaps );
+    h->info.ddCaps.dwCaps         = DDCAPS_GDI | DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_COLORKEY;
+    h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
+    h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
+    SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
+
+    h->dd.dwSize   = sizeof( h->dd );
+    h->surf.dwSize = sizeof( h->surf );
+    h->pal.dwSize  = sizeof( h->pal );
+    h->exe.dwSize  = sizeof( h->exe );
+    h->dd.DestroyDriver = (LPDDHAL_DESTROYDRIVER)DestroyDriver;
+
+#define CB32( set, flag, name ) if( cb->name ) { \
+        *(DWORD FAR *)&h->set.name = cb->name; h->set.dwFlags |= flag; }
+    CB32( dd,   DDHAL_CB32_CANCREATESURFACE,     CanCreateSurface )
+    CB32( dd,   DDHAL_CB32_CREATESURFACE,        CreateSurface )
+    CB32( dd,   DDHAL_CB32_WAITFORVERTICALBLANK, WaitForVerticalBlank )
+    CB32( dd,   DDHAL_CB32_FLIPTOGDISURFACE,     FlipToGDISurface )
+    CB32( dd,   DDHAL_CB32_SETEXCLUSIVEMODE,     SetExclusiveMode )
+    CB32( surf, DDHAL_SURFCB32_DESTROYSURFACE,   DestroySurface )
+    CB32( surf, DDHAL_SURFCB32_LOCK,             Lock )
+    CB32( surf, DDHAL_SURFCB32_UNLOCK,           Unlock )
+    CB32( surf, DDHAL_SURFCB32_BLT,              Blt )
+    CB32( surf, DDHAL_SURFCB32_GETBLTSTATUS,     GetBltStatus )
+    CB32( surf, DDHAL_SURFCB32_FLIP,             Flip )
+    CB32( surf, DDHAL_SURFCB32_GETFLIPSTATUS,    GetFlipStatus )
+#undef CB32
+
+    return( SetInfo( &h->info, bReset ) );
+}
+
+BOOL DDGet32BitDriverName( DD32BITDRIVERDATA_t FAR *d )
+{
+    _fmemcpy( d, &dll, sizeof( dll ) );
+    d->dwContext = m1_linear;
+    return( TRUE );
+}
+
+BOOL DDNewCallbackFns( DCICMD_t FAR *cmd )
+{
+    SetInfo = ((LPDDHALDDRAWFNS)cmd->dwParam1)->lpSetInfo;
+    return( TRUE );
+}
+
+void DDGetVersion( DDVERSIONDATA_t FAR *v )
+{
+    _fmemset( v, 0, sizeof( *v ) );
+    v->dwHALVersion = DD_RUNTIME_VERSION;
+}
+
+DWORD DDHinstance( void )
+{
+    return( m1->cb.hInstance );
+}

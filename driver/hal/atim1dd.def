@@ -1,0 +1,3 @@
+LIBRARY ATIM1DD.DLL
+EXPORTS
+    DriverInit = DriverInit@4
