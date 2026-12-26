@@ -233,7 +233,7 @@ def main():
             ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
             ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 2000 /T 0"], ["32 bpp", "GDITEST: PASS"], 240),
             ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
-            ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
+            ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
         ]
     else:

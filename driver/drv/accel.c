@@ -21,12 +21,16 @@
 #define SC_ALL_Y    (16383ul << 16)
 #define TRANSPARENT_BK 1                /* DRAWMODE.bkMode */
 
-#define SRC_COLOR   0x00000100ul        /* DP_SRC: the foreground colour */
-#define SRC_SCREEN  0x00000300ul
-#define SRC_PATTERN 0x00010100ul        /* PAT_REG0/1 choose between two colours */
+#define COPY        12                  /* the index of R2_COPYPEN and PATCOPY */
+
+/* where the pixels come from: PAT_REG0/1 choose between two colours */
+#define SRC_COLOR   0
+#define SRC_PATTERN 1
+#define SRC_SCREEN  2
+static const DWORD dp_src[3] = { 0x00000100ul, 0x00010100ul, 0x00000300ul };
 
 /* the operation under way */
-static DWORD    op_src;                 /* DP_SRC */
+static WORD     op_src;
 static DWORD    op_colour[2], op_pat[2];    /* the second colour where a bit is set */
 
 /* what is drawn on: the screen or a bitmap in video memory */
@@ -35,9 +39,11 @@ static BOOL     to_screen;
 static DWORD    screen_place, to_place, from_place;     /* DST_OFF_PITCH, SRC_OFF_PITCH */
 
 /* what the registers hold while the engine is ours */
-static DWORD    now_mix, now_src, now_color;
+static WORD     now_index, now_src;     /* of mixes[] and dp_src[] */
+static DWORD    now_color;
 static DWORD    now_to, now_from;
 static WORD     now_dir;
+static BOOL     filling;                /* they are set for plain fills of the screen */
 static WORD     fifo;                   /* free entries, at least */
 static BYTE FAR *regs;
 
@@ -87,8 +93,9 @@ static BOOL TakeEngine( void )
     WR( R_DST_OFF_PITCH, now_to = screen_place );
     WR( R_SRC_OFF_PITCH, now_from = screen_place );
     WR( R_PAT_CNTL, PAT_MONO_8x8 );
-    now_mix = now_src = 0xFFFFFFFFul;
+    now_index = now_src = 0xFFFF;
     now_dir = 0xFFFF;
+    filling = FALSE;
     m1->owner = OWNER_GDI;
     return( TRUE );
 }
@@ -203,22 +210,22 @@ static void End( void )
 
 static void Direction( WORD dir )
 {
-    if( dir != now_dir )
-        WR( R_DST_CNTL, now_dir = dir );
+    filling = FALSE;
+    WR( R_DST_CNTL, now_dir = dir );
 }
 
-/* the registers for op_*, by the index into mixes[]; 8 at most */
-static void Prepare( WORD index )
+/* the registers for op_*, by the index into mixes[] */
+static void SetUp( WORD index )
 {
-    DWORD   mix = (DWORD)mixes[index] << 16 | mixes[index];
-
     m1->busy = 1;
+    filling = FALSE;
+    Room( 7 );
     if( to_place != now_to )
         WR( R_DST_OFF_PITCH, now_to = to_place );
-    if( mix != now_mix )
-        WR( R_DP_MIX, now_mix = mix );
+    if( index != now_index )
+        WR( R_DP_MIX, (DWORD)mixes[now_index = index] << 16 | mixes[index] );
     if( op_src != now_src ) {
-        WR( R_DP_SRC, now_src = op_src );
+        WR( R_DP_SRC, dp_src[now_src = op_src] );
         now_color = ~op_colour[0];
     }
     if( op_src == SRC_PATTERN ) {
@@ -230,11 +237,44 @@ static void Prepare( WORD index )
         WR( R_DP_FRGD_CLR, now_color = op_colour[0] );
 }
 
+/* The same without a call when they hold it already, as they mostly do: on
+ * a Pentium MMX these calls are what limits small operations. */
+#define PREPARE( index ) \
+    if( op_src != now_src || (index) != now_index || op_src == SRC_PATTERN || to_place != now_to || \
+        (op_src == SRC_COLOR && op_colour[0] != now_color) ) \
+        SetUp( index ); \
+    else \
+        m1->busy = 1
+#define ROOM( n )       (fifo >= (n) || Room( n ))
+#define DIRECTION( d )  if( (d) != now_dir ) Direction( d )
+#define BEGIN()         if( bSoftCursor ) Begin()
+#define END()           if( bSoftCursor ) End()
+
 BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSrc, int sx, int sy,
                              WORD w, WORD h, DWORD dwRop, BYTE FAR *lpBrush, LPDRAWMODE lpMode )
 {
     BYTE    rop = (BYTE)(dwRop >> 16);
     WORD    dir = DST_FORWARD, index;
+    DWORD   color;
+
+    /* what Windows draws most: one plain fill of the screen after another */
+    if( filling && rop == 0xF0 && lpBrush && lpDst == lpDriverPDevice && m1->owner == OWNER_GDI && lpBrush[0] & COLORSOLID &&
+        lpBrush[1] == (BYTE)wBpp && *(WORD FAR *)(lpBrush + 2) != BS_HOLLOW && wEnabled && !(lpDst->deFlags & BUSY) &&
+        !bSoftCursor && dx >= 0 && dy >= 0 && (int)w > 0 && (int)h > 0 && dx < wScreenX && dy < wScreenY &&
+        w <= wScreenX - dx && h <= wScreenY - dy && ROOM( 3 ) ) {
+        m1->busy = 1;
+        color = *(DWORD FAR *)(lpBrush + BRUSH_BITS);
+        if( color != now_color ) {
+            if( wBpp == 16 )
+                color &= 0xFFFF;
+            else if( wBpp == 8 )
+                color &= 0xFF;
+            WR( R_DP_FRGD_CLR, now_color = color );
+        }
+        WR( R_DST_Y_X, (DWORD)(WORD)dx << 16 | (WORD)dy );
+        WR( R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | h );
+        return( TRUE );
+    }
 
     if( dx < 0 || dy < 0 || (int)w <= 0 || (int)h <= 0 || !Target( lpDst ) ||
         dx >= to_w || dy >= to_h || w > to_w - dx || h > to_h - dy )
@@ -266,11 +306,11 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
 
     if( op_src == SRC_SCREEN && lpSrc == lpDriverPDevice )
         to_screen = TRUE;               /* the pointer must not get into the copy */
-    Begin();
-    if( !Room( 14 ) )
+    BEGIN();
+    PREPARE( index );
+    if( !ROOM( op_src == SRC_SCREEN ? 6 : 3 ) )
         return( FALSE );
-    Prepare( index );
-    Direction( dir );
+    DIRECTION( dir );
     if( op_src == SRC_SCREEN ) {
         if( from_place != now_from )
             WR( R_SRC_OFF_PITCH, now_from = from_place );
@@ -279,7 +319,8 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
     }
     WR( R_DST_Y_X, (DWORD)(WORD)dx << 16 | (WORD)dy );
     WR( R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | h );   /* starts it */
-    End();
+    filling = op_src == SRC_COLOR && index == COPY && to_place == screen_place;
+    END();
     return( TRUE );
 
 engine:
@@ -288,8 +329,6 @@ engine:
 }
 
 typedef struct { int x, y; } PIXEL;     /* gdidefs.h has other names in POINT */
-
-#define COPY        12                  /* the index of R2_COPYPEN */
 
 static RECT clip;                       /* of the figure, on the screen */
 
@@ -304,9 +343,9 @@ static void Box( int l, int t, int r, int b )
         r = clip.right;
     if( b > clip.bottom )
         b = clip.bottom;
-    if( l >= r || t >= b || !Room( 3 ) )
+    if( l >= r || t >= b || !ROOM( 3 ) )
         return;
-    Direction( DST_FORWARD );
+    DIRECTION( DST_FORWARD );
     WR( R_DST_Y_X, (DWORD)(WORD)l << 16 | (WORD)t );
     WR( R_DST_HEIGHT_WIDTH, (DWORD)(r - l) << 16 | (WORD)(b - t) );
 }
@@ -349,9 +388,9 @@ static void Line( int x0, int y0, int x1, int y1 )
         major = dy;
         minor = dx;
     }
-    if( !Room( 6 ) )
+    if( !ROOM( 6 ) )
         return;
-    Direction( dir );
+    DIRECTION( dir );
     err = 2l * minor - major;
     WR( R_DST_Y_X, (DWORD)(WORD)x0 << 16 | (WORD)y0 );
     WR( R_DST_BRES_ERR, dir & DST_Y_DIR ? err - 1 : err );
@@ -369,7 +408,8 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
     WORD    index = (lpMode->Rop2 - 1) & 15;
     BOOL    outline = pen && pen->dpPenStyle != LS_NOLINE, slanted = FALSE;
     int     i, l, t, r, b;
-    DWORD   in, v;
+    DWORD   v;
+    WORD    in;
 
     if( style != OS_POLYLINE && style != OS_RECTANGLE && style != OS_SCANLINES )
         return( FALSE );
@@ -407,21 +447,21 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
 
     if( style == OS_POLYLINE ) {
         PlainColour( pen->dpPenColor );
-        Begin();
-        if( !Room( 11 ) )
-            return( FALSE );
+        BEGIN();
         if( slanted ) {
+            if( !ROOM( 2 ) )
+                return( FALSE );
             WR( R_SC_LEFT_RIGHT, (DWORD)(clip.right - 1) << 16 | (WORD)clip.left );
             WR( R_SC_TOP_BOTTOM, (DWORD)(clip.bottom - 1) << 16 | (WORD)clip.top );
         }
-        Prepare( index );
+        PREPARE( index );
         for( i = 1; i < n; i++ )
             Line( p[i - 1].x, p[i - 1].y, p[i].x, p[i].y );
-        if( slanted && Room( 2 ) ) {
+        if( slanted && ROOM( 2 ) ) {
             WR( R_SC_LEFT_RIGHT, SC_ALL_X );
             WR( R_SC_TOP_BOTTOM, SC_ALL_Y );
         }
-        End();
+        END();
         return( TRUE );
     }
 
@@ -432,13 +472,11 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
     if( style == OS_SCANLINES ) {       /* the first point has y, the others a start and an end */
         if( !lpBrush )
             return( FALSE );
-        Begin();
-        if( !Room( 8 ) )
-            return( FALSE );
-        Prepare( index );
+        BEGIN();
+        PREPARE( index );
         for( i = 1; i < n; i++ )
             Box( p[i].x, p[0].y, p[i].y, p[0].y + 1 );
-        End();
+        END();
         return( TRUE );
     }
 
@@ -456,25 +494,23 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
         if( !lpBrush )
             return( TRUE );
     }
-    Begin();
-    if( !Room( 16 ) )
-        return( FALSE );
+    BEGIN();
     if( outline && lpBrush && index == COPY && (DWORD)(r - l) * (b - t) <= 8192 ) {
         /* a small one is quicker as two boxes, the inner one on top */
         v = op_colour[0];
         in = op_src;
         PlainColour( pen->dpPenColor );
-        Prepare( COPY );
+        PREPARE( COPY );
         Box( l, t, r, b );
         op_src = in;
         op_colour[0] = v;
-        Prepare( COPY );
+        PREPARE( COPY );
         Box( l + 1, t + 1, r - 1, b - 1 );
-        End();
+        END();
         return( TRUE );
     }
     if( lpBrush ) {
-        Prepare( index );
+        PREPARE( index );
         if( outline )
             Box( l + 1, t + 1, r - 1, b - 1 );
         else
@@ -482,7 +518,7 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
     }
     if( outline ) {
         PlainColour( pen->dpPenColor );
-        Prepare( index );
+        PREPARE( index );
         Box( l, t, r, t + 1 );
         if( b - t > 1 )
             Box( l, b - 1, r, b );
@@ -490,7 +526,7 @@ static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen 
         if( r - l > 1 )
             Box( r - 1, t + 1, r, b - 1 );
     }
-    End();
+    END();
     return( TRUE );
 }
 

@@ -415,6 +415,44 @@ static void s_indexed(void)             /* a mesh, its triangles in changing ord
     IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, (DWORD)n, 0);
     IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLESTRIP, FVF, v, NX * NY, strip, NX * 2, 0);
 }
+/* Triangles that share vertices in every way: as fans round a corner or in no
+ * order, some the other way round or with a vertex twice, and some that share
+ * none (each has its vertices next to each other then). */
+static void mesh(int mixed)
+{
+    enum { NX = 9, NY = 9, QUADS = (NX - 1) * (NY - 1) };
+    static struct vtx v[NX * NY + QUADS * 3];
+    static WORD list[QUADS * 7];
+    int n = 0;
+    for (int y = 0; y < NY; y++)
+        for (int x = 0; x < NX; x++)
+            v[y * NX + x] = at(6 + x * 29.0f + y * 2 + on->shift, 5 + y * 18.0f + (x & 1) * 4 + on->shift, .1f + x * .1f, 1,
+                               0xFF000000 | (DWORD)(x * 30) << 16 | (DWORD)(y * 30) << 8 | (DWORD)((x + y) * 15), NONE,
+                               x / 4.0f, y / 4.0f);
+    for (int k = 0; k < QUADS * 2; k++) {
+        int t = mixed ? k * 37 % (QUADS * 2) : k, x = t / 2 % (NX - 1), y = t / 2 / (NX - 1), a = y * NX + x;
+        int q[2][3] = { { a, a + 1, a + NX + 1 }, { a, a + NX + 1, a + NX } }, turn = k % 3, back = mixed && k % 7 == 3;
+        for (int i = 0; i < 3; i++)
+            list[n++] = (WORD)q[t & 1][((back ? 2 - i : i) + turn) % 3];
+        if (k % 11 == 5) {
+            list[n++] = (WORD)a;
+            list[n++] = (WORD)(k & 1 ? a : a + 1);
+            list[n++] = (WORD)a;
+        }
+    }
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, (DWORD)n, 0);
+    for (int i = 0; i < 30; i++) {
+        v[NX * NY + i] = at(10 + i / 3 * 24.0f + i % 3 * 10 + on->shift, 150 + i % 3 % 2 * 10.0f + on->shift, .05f, 1,
+                            0xFF00FF00 | (DWORD)i * 8, NONE, 0, 0);
+        list[i] = (WORD)(NX * NY + i);
+    }
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY + 30, list, 30, 0);
+}
+static void s_mesh(void) { tex(0, T565); mesh(0); }
+static void s_mesh_flat(void) { rs(D3DRENDERSTATE_SHADEMODE, D3DSHADE_FLAT); mesh(0); }
+static void s_mesh_ccw(void) { rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW); mesh(1); }
+static void s_mesh_cw(void) { rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CW); mesh(1); }
+static void s_mesh_mixed_flat(void) { rs(D3DRENDERSTATE_SHADEMODE, D3DSHADE_FLAT); mesh(1); }
 static void s_wire(void) { rs(D3DRENDERSTATE_FILLMODE, D3DFILL_WIREFRAME); fan_and_strip(); }
 static void s_lines(void)
 {
@@ -467,7 +505,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_two_add_replace, 24), S(s_two_blend, 24), S(s_keyed, 16), S(s_clamp, 16), S(s_perspective, 16), S(s_mips, 16),
     S(s_z, 10), S(s_flat, 10), S(s_fan_strip, 14), S(s_fan_strip_flat, 10), S(s_cull_ccw, 14), S(s_cull_cw, 14),
     S(s_small, 14), S(s_two_small, 20),
-    S(s_indexed, 14),
+    S(s_indexed, 14), S(s_mesh, 20), S(s_mesh_flat, 10), S(s_mesh_ccw, 14), S(s_mesh_cw, 14), S(s_mesh_mixed_flat, 10),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
     S(s_two_mips, 34), S(s_two_mips_new, 34),
 };

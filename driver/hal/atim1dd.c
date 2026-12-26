@@ -78,34 +78,16 @@ void engine_take(void)
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes)
 {
     DWORD off = lin - m1->fb_lin;
-    if (off >= m1->vram || off & 7 || pitch % (8 * bytes) || pitch / bytes > 8184)
+    int shift = 3 + (bytes >> 1);       /* no division: this is done for each change of states */
+    if (off >= m1->vram || off & 7 || pitch & (8 * bytes - 1) || pitch >> shift > 1023)
         return 0;
-    return pitch / bytes / 8 << 22 | off / 8;
+    return pitch >> shift << 22 | off / 8;
 }
 
 static DWORD pix_width(DWORD bytes)
 {
     DWORD w = bytes == 1 ? 2 : bytes == 2 ? 4 : 6;
     return 1u << 24 | w << 16 | w << 8 | w;
-}
-
-/* fills a rectangle; for the callers that may wait */
-void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    need(9);
-    if (!bm)
-        m1->busy = 1;
-    put(R_DP_PIX_WIDTH, pix_width(bytes));
-    put(R_DP_MIX, 7 << 16 | 3);
-    put(R_DST_OFF_PITCH, place);
-    put(R_DP_SRC, 1 << 8);
-    put(R_DP_FRGD_CLR, color);
-    put(R_CLR_CMP_CNTL, 0);
-    put(R_DST_CNTL, 0x23);
-    put(R_DST_Y_X, (DWORD)x << 16 | (DWORD)y);
-    put(R_DST_HEIGHT_WIDTH, (DWORD)w << 16 | (DWORD)h);
 }
 
 /* -------------------------------------------------------------- flips */
