@@ -130,6 +130,17 @@ static void blits(int count)
             say("FAIL blit %d, kind %d: %lx", n, op, (DWORD)r);
             return;
         }
+        if (n % 5 == 0) {                   /* GDI uses the same engine in between */
+            HDC dc = GetDC(NULL);
+            COLORREF c = n % 2 ? 0xFFFFFF : 0;
+            PatBlt(dc, n % 600, 8, 20, 20, c ? WHITENESS : BLACKNESS);
+            BitBlt(dc, n % 600, 40, 20, 20, dc, n % 600, 8, SRCCOPY);
+            if (GetPixel(dc, n % 600 + 19, 59) != c) {
+                bad++;
+                say("FAIL GDI after blit %d", n);
+            }
+            ReleaseDC(NULL, dc);
+        }
         if ((n % 8 == 0 || n == count) && (!same(0, "after blit", n) || !same(1, "after blit", n)))
             return;
     }

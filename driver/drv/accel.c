@@ -25,8 +25,6 @@
 #define SRC_SCREEN  0x00000300ul
 #define SRC_PATTERN 0x00010100ul        /* PAT_REG0/1 choose between two colours */
 
-BOOL bSoftCursor = FALSE;               /* the DIB engine draws the pointer */
-
 /* the operation under way */
 static DWORD    op_src;                 /* DP_SRC */
 static DWORD    op_colour[2], op_pat[2];    /* the second colour where a bit is set */
@@ -41,14 +39,6 @@ static BYTE FAR *regs;
 static const BYTE mixes[16] = { 1, 15, 14, 4, 13, 0, 5, 8, 12, 6, 3, 9, 7, 10, 11, 2 };
 
 #pragma code_seg( _TEXT )
-
-extern void Write32( BYTE FAR *reg, DWORD v );
-#pragma aux Write32 =   \
-    ".386"              \
-    "shl    ecx, 16"    \
-    "mov    cx, ax"     \
-    "mov    es:[bx], ecx" \
-    parm [es bx] [cx ax] modify exact [cx];
 
 #define WR( r, v ) Write32( regs + (r), v )
 

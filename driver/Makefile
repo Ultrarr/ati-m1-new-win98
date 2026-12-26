@@ -11,7 +11,7 @@ C16   = wcc -q -wx -s -zu -zls -4 -zW -wcd=303 $(INC16)
 C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(V) -I$(V)/ddk -I$(V)/vmware -I$(WATCOM)/h/win -I$(WATCOM)/h
 CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
 
-DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel
+DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer
 OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
 all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1.inf

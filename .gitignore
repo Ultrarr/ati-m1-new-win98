@@ -8,6 +8,7 @@ bench/D3BENCH.EXE
 bench/D3DTEST.EXE
 bench/DDTEST.EXE
 bench/GDITEST.EXE
+bench/CURTEST.EXE
 /driver/build/
 bench/bxgart/PCIMP.PCI
 bench/bxgart/libpcidll.a

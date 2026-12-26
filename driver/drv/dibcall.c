@@ -33,22 +33,11 @@ THE SOFTWARE.
 #include <minivdd.h>
 
 #include "minidrv.h"
-#include "cursor.h"
 #include "m1drv.h"
 
 #pragma code_seg( _TEXT )
 
-/* in one access: the compiler splits a DWORD into two */
-static void WriteReg( BYTE FAR *reg, DWORD v )
-{
-    _asm {
-        les     bx, reg
-        mov     eax, v
-        mov     es:[bx], eax
-    }
-}
-
-/* Only the 32-bit half starts the engine, and says so in m1->busy. */
+/* Whoever starts the engine says so in m1->busy. */
 void FAR WaitEngine( void )
 {
     BYTE FAR *regs;
@@ -66,9 +55,9 @@ void FAR WaitEngine( void )
             at = *(volatile DWORD FAR *)(regs + R_BM_GUI_TABLE) & ~15ul;
             if( at == m1->bm_tail )
                 break;
-            WriteReg( regs + R_BM_GUI_TABLE_CMD, at );
-            WriteReg( regs + R_SRC_CNTL, SRC_BM_TO_REGS );
-            WriteReg( regs + R_DST_HEIGHT_WIDTH, 0 );
+            Write32( regs + R_BM_GUI_TABLE_CMD, at );
+            Write32( regs + R_SRC_CNTL, SRC_BM_TO_REGS );
+            Write32( regs + R_DST_HEIGHT_WIDTH, 0 );
         }
     m1->busy = 0;
 }
@@ -82,27 +71,6 @@ VOID WINAPI __loadds BeginAccess( LPPDEVICE dev, WORD left, WORD top, WORD right
 VOID WINAPI __loadds EndAccess( LPPDEVICE dev, WORD flags )
 {
     DIB_EndAccess( dev, flags );
-}
-
-void WINAPI __loadds MoveCursor( int absX, int absY )
-{
-    if( wEnabled )
-        DIB_MoveCursorExt( absX, absY, lpDriverPDevice );
-}
-
-WORD WINAPI __loadds SetCursor_driver( CURSORSHAPE __far *lpCursor )
-{
-    if( !wEnabled )
-        return( 0 );
-    DIB_SetCursorExt( lpCursor, lpDriverPDevice );
-    return( 1 );
-}
-
-/* Exported as DISPLAY.104 */
-void WINAPI __loadds CheckCursor( void )
-{
-    if( wEnabled )
-        DIB_CheckCursorExt( lpDriverPDevice );
 }
 
 DWORD WINAPI __loadds ExtTextOut( LPDIBENGINE lpDestDev, WORD wDestXOrg, WORD wDestYOrg, LPRECT lpClipRect,

@@ -176,6 +176,7 @@ BOOL ConnectVxD( void )
         return( FALSE );
     m1->fb_sel   = MakeSelector( m1->fb_lin, 0x800000ul );
     m1->regs_sel = MakeSelector( m1->regs_lin & ~0xFFFul, 0x1000 );
+    m1->cur_sel  = MakeSelector( m1->fb_lin + m1->vram, 0x1000 );
     return( m1->fb_sel && m1->regs_sel );
 }
 
@@ -366,6 +367,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         if( wBpp == 16 )
             wPDeviceFlags |= FIVE6FIVE;
     }
+    ShowPointer();
     return( 1 );
 }
 

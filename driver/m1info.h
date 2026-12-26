@@ -4,7 +4,7 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   5
+#define M1_VERSION   6
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
@@ -43,6 +43,7 @@ typedef struct {
     DWORD regs_lin;             /* register block 1; block 0 is at + 400h */
     DWORD vram;                 /* bytes that may be used */
     DWORD fb_sel, regs_sel;     /* selectors of both, made by the 16-bit half */
+    DWORD cur_sel;              /* and of the pointer's image, behind the vram bytes */
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
     volatile DWORD busy;        /* the 32-bit half gave the engine work */
     volatile DWORD owner;       /* whose values the engine's registers have */
@@ -73,8 +74,14 @@ typedef struct {
 #define   CRTC_VBLANK_INT    0x00000004ul   /* a blank has begun; 1 clears */
 #define   CRTC_INT_ENABLES   0x2555528Aul   /* the enable bits we keep */
 #define R_CRTC_GEN_CNTL      0x41C
+#define   CRTC_DBL_SCAN      0x01
 #define   CRTC_PIX_WIDTH     0x0700
 #define   CRTC_32BPP         0x0600
+#define R_CUR_CLR0           0x460
+#define R_CUR_CLR1           0x464
+#define R_CUR_OFFSET         0x468
+#define R_CUR_HORZ_VERT_POSN 0x46C
+#define R_CUR_HORZ_VERT_OFF  0x470
 #define R_BUS_CNTL           0x4A0
 #define   BUS_MASTER_DIS     0x00000040ul
 #define   BUS_EXT_REG_EN     0x08000000ul
@@ -82,6 +89,7 @@ typedef struct {
 #define R_DAC_CNTL           0x4C4
 #define   DAC_8BIT_EN        0x0100
 #define R_GEN_TEST_CNTL      0x4D0
+#define   HWCURSOR_ENABLE    0x80
 #define   GUI_ENGINE_ENABLE  0x00000100ul
 #define R_CONFIG_CHIP_ID     0x4E0
 #define R_DST_OFF_PITCH      0x500

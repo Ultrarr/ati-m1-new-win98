@@ -10,6 +10,7 @@ file sswhook.obj
 file scrsw.obj
 file modes.obj
 file accel.obj
+file pointer.obj
 file rt16.obj
 file u4d.obj
 name atim1.drv
