@@ -3,7 +3,8 @@
  * First the same random fills, patterns, copies and texts go to the screen
  * and to a bitmap in memory, which GDI draws with the CPU, and both are
  * compared. Then it times typical operations and prints the CRC of each
- * picture, so that two drivers can be compared. In the desktop's own mode.
+ * picture, so that two drivers can be compared. In the desktop's own mode
+ * or, with /B n, in 640x480 at n bits a pixel.
  * Log: C:\GDITEST.LOG and port E9.
  *   /N n   operations to compare (4000)     /S n   first seed (1)
  *   /E n   operations between two comparisons (8)
@@ -310,7 +311,7 @@ static void times(DWORD ms, int from)
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
-    int count = 4000, ms = 400, from = 0;
+    int count = 4000, ms = 400, from = 0, want = 0;
     char *p;
     HBITMAP keep;
     if ((p = strstr(cmd, "/N")))
@@ -323,9 +324,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         ms = atoi(p + 2);
     if ((p = strstr(cmd, "/O")))
         from = atoi(p + 2);
+    if ((p = strstr(cmd, "/B")))
+        want = atoi(p + 2);
     f = fopen("C:\\GDITEST.LOG", "wb");
     if (!f)
         return 255;
+
+    if (want) {
+        DEVMODEA d = { .dmSize = sizeof d, .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL };
+        d.dmPelsWidth = 640;
+        d.dmPelsHeight = 480;
+        d.dmBitsPerPel = (DWORD)want;
+        LONG r = ChangeDisplaySettingsA(&d, 0);
+        if (r != DISP_CHANGE_SUCCESSFUL) {
+            say("FAIL no such mode: %ld", r);
+            return 1;
+        }
+    }
 
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = DefWindowProcA;
