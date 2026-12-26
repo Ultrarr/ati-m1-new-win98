@@ -4,7 +4,7 @@
  * random places in two video memory surfaces, are repeated in system memory
  * and compared; then flips of three pages, their order and rate. Log:
  * C:\DDTEST.LOG and port E9.
- *   /B 8|16   depth (16)      /N n   blits (3000)      /F n   flips (180)
+ *   /B 8|16|32  depth (16)    /N n   blits (3000)      /F n   flips (180)
  * Exit code: the number of failures.
  * SPDX-License-Identifier: MIT */
 #define INITGUID
@@ -18,7 +18,7 @@ enum { W = 640, H = 480, SW = 320, SH = 240, KEY = 0x25 };
 
 static FILE *f;
 static int bad, bpp = 16;
-static BYTE model[2][SH][SW * 2];
+static BYTE model[2][SH][SW * 4];
 static LPDIRECTDRAWSURFACE s[2];
 
 static void say(const char *fmt, ...)
@@ -55,8 +55,8 @@ static int rnd(int n)
     return (int)((seed >> 16 & 0x7FFF) * (unsigned)n >> 15);
 }
 
-static DWORD get(const BYTE *p) { return bpp == 8 ? *p : *(const WORD *)p; }
-static void put(BYTE *p, DWORD c) { if (bpp == 8) *p = (BYTE)c; else *(WORD *)p = (WORD)c; }
+static DWORD get(const BYTE *p) { return bpp == 8 ? *p : bpp == 16 ? *(const WORD *)p : *(const DWORD *)p; }
+static void put(BYTE *p, DWORD c) { memcpy(p, &c, (size_t)(bpp / 8)); }
 
 /* compares a surface with its model; 1: equal */
 static int same(int i, const char *what, int n)
@@ -85,7 +85,7 @@ static int same(int i, const char *what, int n)
 static void blits(int count)
 {
     int by = bpp / 8, done[4] = { 0 };
-    static BYTE tmp[SH][SW * 2];
+    static BYTE tmp[SH][SW * 4];
 
     for (int i = 0; i < 2; i++) {
         DDSURFACEDESC d = { 0 };
@@ -111,7 +111,7 @@ static void blits(int count)
         if (op == 0) {
             DDBLTFX fx = { 0 };
             fx.dwSize = sizeof fx;
-            fx.dwFillColor = (DWORD)(bpp == 8 ? rnd(256) : rnd(256) * 257);
+            fx.dwFillColor = (DWORD)rnd(256) * (bpp == 8 ? 1 : bpp == 16 ? 0x101 : 0x10101);
             r = IDirectDrawSurface_Blt(s[to], &rd, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
             for (int j = 0; j < h; j++)
                 for (int i = 0; i < w; i++)
@@ -182,7 +182,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     if ((p = strstr(cmd, "/F")))
         nflip = atoi(p + 2);
     f = fopen("C:\\DDTEST.LOG", "wb");
-    if (!f || (bpp != 8 && bpp != 16))
+    if (!f || (bpp != 8 && bpp != 16 && bpp != 32))
         return 255;
 
     WNDCLASSA wc = { 0 };
