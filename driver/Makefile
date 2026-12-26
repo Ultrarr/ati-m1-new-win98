@@ -7,7 +7,7 @@ MCC  = i686-w64-mingw32-gcc
 HOST = gcc
 
 INC16 = -I. -Idrv -I$(V) -I$(V)/ddk -I$(WATCOM)/h/win -I$(WATCOM)/h
-C16   = wcc -q -wx -s -zu -zls -4 -zW -wcd=303 $(INC16)
+C16   = wcc -q -wx -s -zu -zls -5 -ox -zW -wcd=303 $(INC16)
 C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(V) -I$(V)/ddk -I$(V)/vmware -I$(WATCOM)/h/win -I$(WATCOM)/h
 CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
 
