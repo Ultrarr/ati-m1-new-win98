@@ -232,8 +232,25 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
         return FALSE;
     xinc = ((sw << 16) + w / 2) / w & ~15u;
     yinc = ((sh << 16) + h / 2) / h & ~15u;
-    if (xinc >= 255u << 16 || yinc >= 255u << 16)
-        return FALSE;
+    /* The registers end at 256 times smaller, and DDRAW of Windows 98 does not
+     * do it for us: such a copy has few pixels one way, each row or column of
+     * them from one of the source. */
+    if (xinc >= 255u << 16 || yinc >= 255u << 16) {
+        RECT t = *to, f = *from;
+        BOOL across = xinc >= 255u << 16;
+        for (DWORD i = 0, n = across ? w : h; i < n; i++) {
+            if (across) {
+                t.right = (t.left = to->left + (LONG)i) + 1;
+                f.right = (f.left = from->left + (LONG)((2 * i + 1) * sw / (2 * w))) + 1;
+            } else {
+                t.bottom = (t.top = to->top + (LONG)i) + 1;
+                f.bottom = (f.top = from->top + (LONG)((2 * i + 1) * sh / (2 * h))) + 1;
+            }
+            if (!stretch(dop, bytes, &t, lin, pitch, &f, key))
+                return FALSE;
+        }
+        return TRUE;
+    }
     /* from the middle of the first pixel; the register goes to 16 */
     xs = xinc < 24u << 16 ? xinc / 2 : 12u << 16;
     ys = yinc < 24u << 16 ? yinc / 2 : 12u << 16;
