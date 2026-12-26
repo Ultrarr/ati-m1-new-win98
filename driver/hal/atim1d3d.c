@@ -54,6 +54,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define S3_REPLACE      (0u << 22)
 #define S3_MODULATE     (1u << 22)
 #define S3_DECAL        (2u << 22)
+#define S3_LIGHT        (3u << 22)
 #define S3_NO_MIPS      (1u << 24)
 #define S3_MAG_LINEAR   (1u << 25)
 #define S3_MIN(f)       ((DWORD)(f) << 26)  /* 1: between two levels, 2: inside one */
@@ -668,7 +669,7 @@ static DWORD textures(const CONTEXT3D *c, const SURF *t, const SURF *t2, DWORD *
             low = low2;
         *widths |= (DWORD)t2->chip << 4;
         size |= (DWORD)t2->lw << 16 | (DWORD)t2->size << 20 | (DWORD)t2->lh << 24;
-        cntl |= TC_COMPOSITE | (s2[D3DTSS_COLOROP] == D3DTOP_ADD ? TC_COMBINE(2) :
+        cntl |= TC_COMPOSITE | (op == D3DTOP_ADD ? TC_COMBINE(2) :
                                 op == D3DTOP_BLENDTEXTUREALPHA ? TC_C_ALPHA : TC_COMBINE(1));
         if (s2[D3DTSS_MINFILTER] >= D3DTFN_LINEAR)
             cntl |= TC_C_MIN_LINEAR;
@@ -796,7 +797,7 @@ static BOOL prepare(CONTEXT3D *c)
             vs.ouv2 = uv_offset((int)n2);
             if (vs.ouv2 != vs.ouv)
                 vs.how |= V_TEXTURE2;
-            if (op == D3DTOP_ADD && (r3 & S3_DECAL) == S3_REPLACE)
+            if (op == D3DTOP_ADD && (r3 & S3_LIGHT) == S3_REPLACE)
                 ones(RGB_BITS);         /* this one always takes the vertex's colour */
         }
         cntl = textures(c, t, t2, &r3, &widths);
