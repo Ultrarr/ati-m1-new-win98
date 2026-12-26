@@ -104,6 +104,22 @@ static void init_bm(DWORD dev)
     }
 }
 
+/* the chip's list of PCI capabilities has the AGP */
+static BOOL on_agp(DWORD dev)
+{
+    DWORD at, n;
+    if (!(pci(dev, 4) & 0x100000ul))
+        return FALSE;
+    at = pci(dev, 0x34) & 0xFC;
+    for (n = 0; at >= 0x40 && n < 48; n++) {
+        DWORD c = pci(dev, at);
+        if ((c & 0xFF) == 2)
+            return TRUE;
+        at = c >> 8 & 0xFC;
+    }
+    return FALSE;
+}
+
 static BOOL init_card(void)
 {
     DWORD dev = find_card(), aux;
@@ -125,6 +141,7 @@ static BOOL init_card(void)
         return FALSE;
     if (vram_size() < info->vram)
         info->vram = vram_size();
+    info->agp = on_agp(dev);
     init_bm(dev);
     return TRUE;
 }

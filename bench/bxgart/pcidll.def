@@ -1,0 +1,8 @@
+; what bxgart.c takes from Windows 98's PCI.DLL
+LIBRARY PCI.DLL
+EXPORTS
+    PCIAllocatePages
+    PCIGetHandleInfo
+    PCILinToPhys
+    PCIReadConfig
+    PCIWriteConfig

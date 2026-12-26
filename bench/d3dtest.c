@@ -5,7 +5,9 @@
  * fails when more than 2% of the pixels do (edges may differ by a pixel;
  * in "perspective" 5%: both devices approximate it).
  *
- *   D3DTEST [/V]        /V also prints the first pixels that differ
+ *   D3DTEST [/V] [/A | /M | /N]
+ *     /V also prints the first pixels that differ
+ *     /A puts the textures into AGP memory, /M and /N only every other one
  *
  * Results go to C:\D3DTEST.LOG and to port E9 (the emulators' debug port).
  * SPDX-License-Identifier: MIT */
@@ -30,7 +32,7 @@ static IDirect3D7 *d3d;
 static int verbose;
 
 /* one of the two devices, with its own surfaces */
-enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, NTEX };
+enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, NTEX };
 static struct dev {
     IDirect3DDevice7 *d;
     IDirectDrawSurface7 *rt, *zb, *tex[NTEX];
@@ -100,17 +102,51 @@ static DWORD texel(int kind, int level, DWORD x, DWORD y)
         DWORD g = 255 - bx * 32;
         return ((bx ^ by) & 1 ? 0x80000000 : 0xFF000000) | g << 16 | g << 8 | g;
     }
+    if (kind == TSMALL)
+        return x ^ y ? 0xFFF08040 : 0xFF40C0F0;
     if (kind == TKEYED && k % 3 == 0)
         return 0xFF00FF00;
     return ((k & 3) == 0 ? 0 : (k & 3) == 1 ? 0x80000000 : 0xFF000000) | (k * 47 & 0xF0) << 16 | (k * 89 & 0xF0) << 8 | (k * 151 & 0xF0);
+}
+
+static char agp;                /* /A: textures in AGP memory, /M and /N: every other one */
+
+/* The driver may keep a texture that is asked for in AGP memory in its own
+ * memory while there is room: this takes the room away. */
+static int fill_up(IDirectDrawSurface7 **s, int most)
+{
+    int n = 0;
+    for (DWORD size = 1024; size >= 8; size /= 2)
+        while (n < most && SUCCEEDED(surface(DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM, 0, size,
+                                             size, &formats[T565], 1, &s[n])))
+            n++;
+    return n;
 }
 
 static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurface7 **out)
 {
     const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : T565];
     IDirectDrawSurface7 *s, *next;
-    TRY(surface(DDSCAPS_TEXTURE | caps, caps2, 64, 64, f, kind == TMIPS ? 7 : 1, out));
+    DWORD size = kind == TSMALL ? 2 : 64;
+    static IDirectDrawSurface7 *room[128];
+    HRESULT hr;
+    int n;
+    if (!(caps & DDSCAPS_SYSTEMMEMORY) && (agp == 'a' || (agp == 'm' && kind & 1) || (agp == 'n' && !(kind & 1)))) {
+        caps = DDSCAPS_VIDEOMEMORY | DDSCAPS_NONLOCALVIDMEM;
+        caps2 = 0;
+    }
+    n = caps & DDSCAPS_NONLOCALVIDMEM ? fill_up(room, sizeof room / sizeof *room) : 0;
+    hr = surface(DDSCAPS_TEXTURE | caps, caps2, size, size, f, kind == TMIPS ? 7 : 1, out);
+    for (int i = 0; i < n; i++)
+        IDirectDrawSurface7_Release(room[i]);
+    TRY(hr);
     s = *out;
+    if (caps & DDSCAPS_NONLOCALVIDMEM) {
+        DDSCAPS2 where;
+        TRY(IDirectDrawSurface7_GetCaps(s, &where));
+        if (!(where.dwCaps & DDSCAPS_NONLOCALVIDMEM))
+            return DDERR_NONONLOCALVIDMEM;
+    }
     IDirectDrawSurface7_AddRef(s);
     for (int level = 0; s; level++) {
         DDSURFACEDESC2 d;
@@ -266,6 +302,8 @@ static void s_two_modulate_replace(void)
     shaded();
 }
 static void s_two_own_uv(void) { ts(1, D3DTSS_TEXCOORDINDEX, 1); s_two_modulate(); }
+static void s_small(void) { tex(0, TSMALL); shaded(); }     /* 2 x 2 texels */
+static void s_two_small(void) { tex(0, T4444); tex(1, TSMALL); op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2); shaded(); }
 static void s_two_add(void) { tex(0, T565); tex(1, TLIGHT); op(1, D3DTOP_ADD, D3DTOP_SELECTARG2); ts(1, D3DTSS_TEXCOORDINDEX, 1); shaded(); }
 static void s_two_add_replace(void) { op(0, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1); s_two_add(); }
 static void s_two_blend(void)
@@ -406,6 +444,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_blend_destcolor, 18), S(s_two_modulate, 34), S(s_two_modulate_replace, 34), S(s_two_own_uv, 34), S(s_two_add, 24),
     S(s_two_add_replace, 24), S(s_two_blend, 24), S(s_keyed, 16), S(s_clamp, 16), S(s_perspective, 16), S(s_mips, 16),
     S(s_z, 10), S(s_flat, 10), S(s_fan_strip, 14), S(s_fan_strip_flat, 10), S(s_cull_ccw, 14), S(s_cull_cw, 14),
+    S(s_small, 14), S(s_two_small, 20),
     S(s_indexed, 14),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
 };
@@ -493,7 +532,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     HRESULT (WINAPI *create)(GUID *, void **, REFIID, IUnknown *);
     HRESULT hr;
     HWND w;
-    verbose = cmd[0] == '/' && (cmd[1] | 32) == 'v';
+    for (; *cmd; cmd++)
+        if (cmd[0] == '/' && cmd[1]) {
+            char o = (char)(cmd[1] | 32);
+            if (o == 'v')
+                verbose = 1;
+            else
+                agp = o;
+        }
     log_file = CreateFileA("C:\\D3DTEST.LOG", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     ZeroMemory(&c, sizeof c);
     c.lpfnWndProc = DefWindowProcA;

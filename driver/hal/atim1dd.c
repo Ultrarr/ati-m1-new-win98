@@ -3,7 +3,7 @@
  * key by the drawing engine, page flips.
  *
  * DDRAW loads it above 2 GB with shared sections, so one copy serves all
- * processes. It imports only from KERNEL32: the calls come with the Win16 lock held.
+ * processes. It imports only from KERNEL32 and DDRAW: the calls come with the Win16 lock held.
  *
  * Registers from the headers of the MIT-licensed DRM and X.org drivers.
  * SPDX-License-Identifier: MIT */
@@ -47,6 +47,7 @@ void engine_init(void)
     m1->reinit = 0;
     wr(R_GEN_TEST_CNTL, rd(R_GEN_TEST_CNTL) | GUI_ENGINE_ENABLE);
     bm_start();
+    agp_start();
     in_3d = 0;
     need(14);
     put(R_CONTEXT_MASK, 0xFFFFFFFF);
@@ -210,7 +211,7 @@ static DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
         return HANDLED;
     }
     if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
-        texels_changed = 1;
+        texels_change(lin);
     d->ddRVal = DD_OK;
     return NOTHANDLED;              /* DDRAW computes the address */
 }
@@ -237,6 +238,9 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     DWORD dop, sop = 0;
     int dx = d->rDest.left, dy = d->rDest.top, sx = 0, sy = 0, dir = 3;
 
+    /* also when DDRAW has to do it */
+    if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
+        texels_change(dst->fpVidMem);
     if (d->dwFlags & ~known || !(d->dwFlags & (fills | DDBLT_ROP)) ||
         (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
@@ -268,8 +272,6 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         engine_init();
     if (in_3d)
         leave_3d();
-    if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
-        texels_changed = 1;
 
     if (!(d->dwFlags & DDBLT_WAIT) && !has_room()) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
