@@ -12,6 +12,7 @@
 #include <initguid.h>
 #include "m1hal.h"
 #include <d3dhal.h>
+#include "m1glhal.h"
 
 /* missing in MinGW's headers */
 struct _DDHAL_CREATESURFACEEXDATA {
@@ -3149,4 +3150,12 @@ void d3d_init(M1CB32 *cb)
     cb->GetDriverInfo = (DWORD)GetDriverInfo;
     cb->d3d_global = (DWORD)&global;
     cb->d3d_callbacks = (DWORD)&callbacks;
+}
+
+/* for ATIM1GL.DLL, which draws without Direct3D's runtime */
+static void WINAPI wait_for_chip(void) { engine_wait(); }
+const M1GLHAL *WINAPI OpenGLCalls(DWORD version)
+{
+    static const M1GLHAL calls = { ContextCreate, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
+    return version == M1GLHAL_VERSION && m1 ? &calls : NULL;
 }

@@ -1,4 +1,4 @@
-# ATIM1.DRV, ATIM1.VXD (Open Watcom) and ATIM1DD.DLL (MinGW-w64) in build/.
+# ATIM1.DRV, ATIM1.VXD (Open Watcom), ATIM1DD.DLL and ATIM1GL.DLL (MinGW-w64) in build/.
 # Open Watcom's wcc, wcc386, wasm, wlink, wlib and wrc must be on the PATH and
 # WATCOM set; its linker must know the systems "windows", "dos" and "win_vxd".
 V    = ../reference/vmdisp9x
@@ -14,7 +14,7 @@ CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unus
 DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer bitmaps
 OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/glyphs.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
-all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1.inf
+all: $(B)/atim1.drv $(B)/atim1.vxd $(B)/atim1dd.dll $(B)/atim1gl.dll $(B)/atim1.inf
 
 $(B)/%.obj: drv/%.c m1info.h drv/m1drv.h | $(B)
 	$(C16) -fo=$@ $<
@@ -49,11 +49,18 @@ $(B)/atim1.vxd: $(B)/atim1vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim1vxd.lnk
 	cd $(B) && wlink op quiet @../vxd/atim1vxd.lnk
 	$(B)/fixlink -vxd32 $@
 
-$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/m1hal.h hal/atim1dd.def hal/ddraw.def m1info.h $(B)/fixlink
+$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/m1hal.h hal/atim1dd.def hal/ddraw.def m1glhal.h m1info.h $(B)/fixlink
 	i686-w64-mingw32-dlltool -k -d hal/ddraw.def -l $(B)/libheap.a
 	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/atim1dd.def $(B)/libheap.a -lkernel32 -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
 	$(B)/fixlink -shared $@
+
+GLC = $(addprefix gl/,main.c state.c vertex.c tex.c pixels.c list.c eval.c chip.c)
+$(B)/atim1gl.dll: $(GLC) $(wildcard gl/*.h) gl/atim1gl.def gl/kernel32.def m1glhal.h | $(B)
+	i686-w64-mingw32-dlltool -k -d gl/kernel32.def -l $(B)/liblock.a
+	$(MCC) $(CDLL) -Wno-cast-function-type -ffast-math -s -shared -nostdlib -o $@ $(GLC) gl/atim1gl.def $(B)/liblock.a \
+	  -lkernel32 -luser32 -lgdi32 -lddraw -lgcc \
+	  -Wl,-e,_DllMain@12,--image-base,0x69D00000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
 
 $(B)/atim1.inf: atim1.inf | $(B)
 	sed 's/$$/\r/' $< > $@
