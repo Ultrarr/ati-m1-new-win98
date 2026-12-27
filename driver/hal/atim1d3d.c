@@ -1080,8 +1080,18 @@ static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha
 static DWORD levels(const DWORD *s, const SURF *t, DWORD low, DWORD size)
 {
     BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
-    DWORD mip = s[D3DTSS_MIPFILTER], r3;
+    DWORD mip = s[D3DTSS_MIPFILTER], least, r3;
 
+    /* Nothing smaller than a quarter of the texture is drawn (from 512 texels
+     * on: than 64). The chip takes one step a triangle for the level and only
+     * divides it by the pixel's own w, so the near end of a long floor gets a
+     * level too small by log2(far / near): grey mud. ATI's driver stops at the
+     * same place for 256 texels. A filter that blends texels does not go to
+     * the last two levels, hence the 4; one that takes the nearest texel is
+     * left alone, as few games use it. */
+    least = !lin ? 0 : t->size >= 8 ? 4 : t->size > 4 ? t->size - 4 : 0;
+    if (low < least)
+        low = least;
     if (low > t->size)
         low = t->size;
     size |= t->lw | (DWORD)t->size << 4 | (DWORD)t->lh << 8 | low << 12;
