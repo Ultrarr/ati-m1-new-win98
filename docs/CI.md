@@ -5,7 +5,7 @@
 
 **`build`** собирает агент стенда, драйвер и тестовые программы. Затем
 `ci/checkdrv.py` проверяет файлы драйвера: форматы NE, LE и PE, версию
-Windows 4.0, общие секции и импорт `atim1dd.dll` (только `KERNEL32` и `DDRAW`), список файлов
+Windows 4.0, общие секции и импорт `atim1dd.dll` (только `KERNEL32` и `DDRAW`), импорт и функции `atim1gl.dll`, список файлов
 и карт в INF. Собранный драйвер лежит в артефакте `atim1`.
 
 **`emulator`** ставит драйвер из INF на win98rw в 86Box (Pentium MMX 200, Rage
@@ -21,6 +21,7 @@ Pro PCI, 8 МБ) и запускает каждый тест на своей к�
 | `d3dtest` | `D3DTEST`: 91 проверка Direct3D против программного устройства win98rw |
 | `d3dold` | `D3DOLD`: 14 сцен через вызовы DirectX 5 и те же 14 через DirectX 3 |
 | `d3bench` | `D3BENCH /E /F 10`: картинки в DirectX 6, 7 и 8 те же, что у штатного драйвера |
+| `gltest16`, `gltest32` | `GLTEST`: 806 проверок точек OpenGL через `atim1gl.dll` |
 | `overlay16`, `overlay32` | `OVTEST` на Rage XL: на снимках экрана видео там и такое, как должно быть. У этой карты оверлей как у Mobility, с `YV12` |
 | `haltest` | `HALTEST /T` из win98rw |
 

@@ -18,9 +18,9 @@ def main():
     build, bench = ROOT / "driver/build", ROOT / "bench"
     files = {"README.TXT": text(ROOT / "package/README.txt"),
              "LICENSE.TXT": text(ROOT / "reference/vmdisp9x/LICENSE")}
-    for name in ("atim1.inf", "atim1.drv", "atim1.vxd", "atim1dd.dll"):
+    for name in ("atim1.inf", "atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1gl.dll"):
         files["DRIVER/" + name.upper()] = (build / name).read_bytes()
-    for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST"):
+    for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST", "GLTEST", "GLBENCH"):
         files["TESTS/%s.EXE" % name] = (bench / (name + ".EXE")).read_bytes()
     with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():

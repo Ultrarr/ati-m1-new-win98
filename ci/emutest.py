@@ -24,8 +24,8 @@ from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
-DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE")
+DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1gl.dll", "atim1.inf")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE", "GLTEST.EXE")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
             "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "mesh": "efc2cab3", "texture_upload": "adea73ef"}
@@ -190,7 +190,7 @@ def install(a, card=PRO):
         text = m.get("/INST.TXT").decode("latin-1") if ok else ""
         print(text)
         have = mtool("mdir", "-b", "-i", f"{m.disk}{PART}", "::/WINDOWS/SYSTEM").decode("latin-1").upper()
-        missing = [f for f in DRIVER_FILES[:3] if f"/{f.upper()}" not in have]
+        missing = [f for f in DRIVER_FILES[:4] if f"/{f.upper()}" not in have]
         if not ok or missing:
             sys.exit(f"FAIL install: not in C:\\WINDOWS\\SYSTEM: {missing}")
         print(f"PASS install, {m.seconds:.0f} s")
@@ -276,6 +276,8 @@ def main():
             ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
             ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
             ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
+            ("gltest16", [r"C:\GLTEST.EXE /B 16"], ["ATIM1GL", "16 bpp", "GLTEST: PASS"], 240),
+            ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM1GL", "32 bpp", "GLTEST: PASS"], 240),
             ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
             ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
@@ -287,7 +289,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()
