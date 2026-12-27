@@ -32,7 +32,7 @@ static IDirect3D7 *d3d;
 static int verbose;
 
 /* one of the two devices, with its own surfaces */
-enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, NTEX };
+enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TP8, TP8MIPS, TP8OTHER, TP8KEYED, NTEX };
 static struct dev {
     IDirect3DDevice7 *d;
     IDirectDrawSurface7 *rt, *zb, *tex[NTEX];
@@ -66,6 +66,7 @@ static const DDPIXELFORMAT formats[] = {
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, { 16 }, { 0x7C00 }, { 0x03E0 }, { 0x001F }, { 0x8000 } },
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, { 16 }, { 0x0F00 }, { 0x00F0 }, { 0x000F }, { 0xF000 } },
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, { 32 }, { 0xFF0000 }, { 0xFF00 }, { 0xFF }, { 0xFF000000 } },
+    { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_PALETTEINDEXED8, 0, { 8 }, { 0 }, { 0 }, { 0 }, { 0 } },
 };
 static const DDPIXELFORMAT depth = { sizeof(DDPIXELFORMAT), DDPF_ZBUFFER, 0, { 16 }, { 0 }, { 0xFFFF }, { 0 }, { 0 } };
 
@@ -111,6 +112,33 @@ static DWORD texel(int kind, int level, DWORD x, DWORD y)
     return ((k & 3) == 0 ? 0 : (k & 3) == 1 ? 0x80000000 : 0xFF000000) | (k * 47 & 0xF0) << 16 | (k * 89 & 0xF0) << 8 | (k * 151 & 0xF0);
 }
 
+/* 256 blocks of 4 texels, each with its own of the 256 colours */
+static BYTE index_of(int level, DWORD x, DWORD y)
+{
+    return (BYTE)((y << level >> 2) * 16 + (x << level >> 2) + (DWORD)level * 40);
+}
+
+static HRESULT new_palette(IDirectDrawSurface7 *s, int seed)
+{
+    PALETTEENTRY e[256];
+    IDirectDrawPalette *p;
+    for (int i = 0; i < 256; i++) {
+        e[i].peRed = (BYTE)((i * 7 + seed * 40) & 0xF8);
+        e[i].peGreen = (BYTE)((i ^ seed * 85) & 0xFC);
+        e[i].peBlue = (BYTE)((i * 29 + seed * 90) & 0xF8);
+        e[i].peFlags = 0;
+    }
+    if (IDirectDrawSurface7_GetPalette(s, &p) == DD_OK) {
+        HRESULT hr = IDirectDrawPalette_SetEntries(p, 0, 0, 256, e);
+        IDirectDrawPalette_Release(p);
+        return hr;
+    }
+    TRY(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &p, NULL));
+    TRY(IDirectDrawSurface7_SetPalette(s, p));
+    IDirectDrawPalette_Release(p);
+    return S_OK;
+}
+
 static char agp;                /* /A: textures in AGP memory, /M and /N: every other one */
 
 /* The driver may keep a texture that is asked for in AGP memory in its own
@@ -127,7 +155,7 @@ static int fill_up(IDirectDrawSurface7 **s, int most)
 
 static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurface7 **out)
 {
-    const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : T565];
+    const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : kind >= TP8 ? 4 : T565];
     IDirectDrawSurface7 *s, *next;
     DWORD size = kind == TSMALL ? 2 : 64;
     static IDirectDrawSurface7 *room[128];
@@ -138,7 +166,7 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         caps2 = 0;
     }
     n = caps & DDSCAPS_NONLOCALVIDMEM ? fill_up(room, sizeof room / sizeof *room) : 0;
-    hr = surface(DDSCAPS_TEXTURE | caps, caps2, size, size, f, kind == TMIPS ? 7 : 1, out);
+    hr = surface(DDSCAPS_TEXTURE | caps, caps2, size, size, f, kind == TMIPS || kind == TP8MIPS ? 7 : 1, out);
     for (int i = 0; i < n; i++)
         IDirectDrawSurface7_Release(room[i]);
     TRY(hr);
@@ -158,8 +186,12 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         TRY(IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL));
         for (DWORD y = 0; y < d.dwHeight; y++)
             for (DWORD x = 0; x < d.dwWidth; x++) {
-                DWORD c = texel(kind, level, x, y);
-                DWORD v = field(c >> 16 & 255, f->dwRBitMask) | field(c >> 8 & 255, f->dwGBitMask) | field(c & 255, f->dwBBitMask);
+                DWORD c = texel(kind, level, x, y), v;
+                if (kind >= TP8) {
+                    ((BYTE *)d.lpSurface)[(LONG)y * d.lPitch + (LONG)x] = index_of(level, x, y);
+                    continue;
+                }
+                v = field(c >> 16 & 255, f->dwRBitMask) | field(c >> 8 & 255, f->dwGBitMask) | field(c & 255, f->dwBBitMask);
                 BYTE *p = (BYTE *)d.lpSurface + (LONG)y * d.lPitch;
                 if (f->dwRGBAlphaBitMask)
                     v |= field(c >> 24, f->dwRGBAlphaBitMask);
@@ -169,7 +201,7 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
                     ((DWORD *)p)[x] = v;
             }
         IDirectDrawSurface7_Unlock(s, NULL);
-        if (kind != TMIPS || FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &mip, &next)))
+        if ((kind != TMIPS && kind != TP8MIPS) || FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &mip, &next)))
             next = NULL;
         IDirectDrawSurface7_Release(s);
         s = next;
@@ -178,6 +210,12 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         DDCOLORKEY k = { 0x07E0 & field(0xFF, 0x7E0), 0x07E0 };
         TRY(IDirectDrawSurface7_SetColorKey(*out, DDCKEY_SRCBLT, &k));
     }
+    if (kind == TP8KEYED) {
+        DDCOLORKEY k = { 0x47, 0x47 };
+        TRY(IDirectDrawSurface7_SetColorKey(*out, DDCKEY_SRCBLT, &k));
+    }
+    if (kind >= TP8)
+        TRY(new_palette(*out, kind - TP8));
     return S_OK;
 }
 
@@ -359,13 +397,14 @@ static void s_perspective(void)
     tex(0, T565);
     draw(D3DPT_TRIANGLESTRIP, v, 4);
 }
-static void s_mips(void)
+static void mips(int kind)
 {
-    tex(0, TMIPS);
+    tex(0, kind);
     ts(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
     for (int i = 0, x = 0, s = 128; s >= 8; x += s, s /= 2, i++)
         quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
 }
+static void s_mips(void) { mips(TMIPS); }
 static void s_mips_near(void)           /* a little smaller than each level */
 {
     tex(0, TMIPS);
@@ -529,6 +568,44 @@ static void s_after_blit(void)          /* states must come back after the 2D en
     quad(0, H / 2, W, H / 2, .5f, WHITE, WHITE, NONE, NONE);
 }
 
+static void s_p8(void) { tex(0, TP8); plain(); }
+static void s_p8_linear(void)
+{
+    tex(0, TP8);
+    ts(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+    ts(0, D3DTSS_MINFILTER, D3DTFN_LINEAR);
+    plain();
+}
+static void s_p8_keyed(void) { tex(0, TP8KEYED); rs(D3DRENDERSTATE_COLORKEYENABLE, TRUE); plain(); }
+static void s_p8_palettes(void)         /* from one palette to another, and 16-bit texels between */
+{
+    static const int t[8] = { TP8, TP8OTHER, TP8MIPS, T565, TP8KEYED, TP8, TP8OTHER, TMIPS };
+    for (int i = 0; i < 40; i++) {
+        tex(0, t[i % 8]);
+        quad(i % 10 * 25.0f, i / 10 * 32.0f, 25, 32, .5f, WHITE, WHITE, NONE, NONE);
+    }
+}
+static void s_p8_new_colours(void)      /* of a texture that has been drawn */
+{
+    tex(0, TP8);
+    for (int i = 0; i < 40; i++) {      /* more than the driver keeps images of */
+        new_palette(on->tex[TP8], 3 + i);
+        quad(i % 10 * 25.0f, i / 10 * 32.0f, 25, 32, .5f, WHITE, WHITE, NONE, NONE);
+    }
+    new_palette(on->tex[TP8], 0);
+}
+static void s_p8_mips(void) { mips(TP8MIPS); }
+static void lit(int a, int b)           /* one modulated by another */
+{
+    tex(0, a); tex(1, b);
+    op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2);
+    shaded();
+}
+static void s_p8_light(void) { lit(TP8, TLIGHT); }
+static void s_p8_two(void) { lit(TP8, TP8OTHER); }
+static void s_p8_second(void) { lit(T565, TP8); }
+static void s_p8_mips_light(void) { tex(1, TLIGHT); op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2); mips(TP8MIPS); }
+
 static const struct { const char *name; void (*draw)(void); int off; } scenes[] = {
 #define S(f, off) { #f, f, off }
     S(s_shaded, 10), S(s_565, 16), S(s_1555, 18), S(s_4444, 22), S(s_8888, 18), S(s_replace, 22), S(s_replace_da, 18),
@@ -545,6 +622,8 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_indexed, 14), S(s_mesh, 20), S(s_mesh_flat, 10), S(s_mesh_ccw, 14), S(s_mesh_cw, 14), S(s_mesh_mixed_flat, 10),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
     S(s_two_mips, 34), S(s_two_mips_new, 34),
+    S(s_p8, 16), S(s_p8_linear, 18), S(s_p8_keyed, 16), S(s_p8_palettes, 16), S(s_p8_new_colours, 16), S(s_p8_mips, 16),
+    S(s_p8_light, 34), S(s_p8_two, 34), S(s_p8_second, 34), S(s_p8_mips_light, 34),
 };
 
 static void defaults(void)

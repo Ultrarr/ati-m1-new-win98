@@ -149,10 +149,11 @@ BOOL DDCreateDriverObject( int bReset )
     h->heap[0].dwFlags = VIDMEM_ISLINEAR;
     h->heap[0].fpStart = m1->fb_lin + used;
     h->heap[0].fpEnd   = m1->fb_lin + m1->vram - 1;
+    if( M1_HAS_ROOM( m1 ) )
+        h->heap[0].fpEnd  -= M1_PALETTE_ROOM( m1 ) + (agp ? M1_SHADOWS : 0);
     if( agp ) {
         /* DDRAW finds the addresses and tells UpdateNonLocalHeap (hal/) */
         h->info.vmiData.dwNumHeaps = 2;
-        h->heap[0].fpEnd  -= M1_SHADOWS;
         h->heap[1].dwFlags = VIDMEM_ISLINEAR | VIDMEM_ISNONLOCAL | VIDMEM_ISWC;
         h->heap[1].fpEnd   = M1_AGP_HEAP - 1;
         h->heap[1].ddsCaps.dwCaps = h->heap[1].ddsCapsAlt.dwCaps = NOT_IN_AGP;

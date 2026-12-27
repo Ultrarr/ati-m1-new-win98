@@ -24,7 +24,7 @@ from pathlib import Path
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
 DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3BENCH.EXE", "GDITEST.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
             "texture_switch": "d31d7ee4", "texture_upload": "adea73ef"}
@@ -233,6 +233,7 @@ def main():
             ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
             ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 2000 /T 0"], ["32 bpp", "GDITEST: PASS"], 240),
             ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
+            ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
             ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
         ]
@@ -243,7 +244,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

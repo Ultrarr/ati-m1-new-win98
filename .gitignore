@@ -6,6 +6,7 @@ __pycache__/
 /stand/agent/w98agent.exe
 bench/D3BENCH.EXE
 bench/D3DTEST.EXE
+bench/D3DOLD.EXE
 bench/DDTEST.EXE
 bench/GDITEST.EXE
 bench/CURTEST.EXE

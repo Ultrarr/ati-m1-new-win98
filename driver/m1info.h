@@ -10,7 +10,13 @@
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
 #define M1_BM_PAGES  64         /* for the bus master: 16 KB of table, the rest packets */
 #define M1_AGP_HEAP  0x1000000ul    /* address space for textures in AGP memory */
-#define M1_SHADOWS   0x40000ul  /* AGP: the end of the video memory, for copies of textures */
+#define M1_SHADOWS   0x40000ul  /* AGP: near the end of the video memory, for copies of textures */
+/* behind them, on any bus: images of texture palettes, a 32nd of the memory */
+#define M1_MOST_PALETTES 254
+#define M1_PALETTES(m1) ((m1)->vram >> 16 < M1_MOST_PALETTES ? (m1)->vram >> 16 : M1_MOST_PALETTES)
+#define M1_PALETTE_ROOM(m1) (M1_PALETTES( m1 ) * 2048ul)
+/* the largest modes leave none for these on a small card */
+#define M1_HAS_ROOM(m1) ((m1)->pitch * (m1)->height + 4096 + M1_SHADOWS + M1_PALETTE_ROOM( m1 ) < (m1)->vram)
 
 /* M1INFO.owner */
 #define OWNER_NONE   0
