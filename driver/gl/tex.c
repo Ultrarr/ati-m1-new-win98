@@ -343,6 +343,19 @@ static void adapt(BYTE *c, int n, GLenum base)
         }
 }
 
+static void touched(LEVEL *l, int y, int h)
+{
+    if (!l->dirty) {
+        l->dirty = 1;
+        l->y0 = y;
+        l->y1 = y + h;
+    } else {
+        if (y < l->y0) l->y0 = y;
+        if (y + h > l->y1) l->y1 = y + h;
+    }
+    gc->dirty |= D_STATE;
+}
+
 /* rows of texels into a level; from RGBA */
 static void store(TEX *t, LEVEL *l, int x, int y, int w, int h, BYTE *rgba, DWORD row)
 {
@@ -356,15 +369,7 @@ static void store(TEX *t, LEVEL *l, int x, int y, int w, int h, BYTE *rgba, DWOR
                     c[k] ^= 255;
         to_format(t->format, to, c, w);
     }
-    if (!l->dirty) {
-        l->dirty = 1;
-        l->y0 = y;
-        l->y1 = y + h;
-    } else {
-        if (y < l->y0) l->y0 = y;
-        if (y + h > l->y1) l->y1 = y + h;
-    }
-    gc->dirty |= D_STATE;
+    touched(l, y, h);
 }
 
 /* ---------------------------------------------------------- objects */
@@ -610,6 +615,49 @@ static LEVEL *new_level(GLenum target, int level, GLint internal, int w, int h, 
     return l->data ? l : NULL;
 }
 
+/* The usual pictures, bytes of RGB and RGBA, straight into the level; FALSE:
+ * they need more work. */
+static BOOL quick_store(TEX *t, LEVEL *l, int x, int y, int w, int h, GLenum format, GLenum type, const BYTE *p)
+{
+    int size = components(format), r = format == GL_BGRA_EXT || format == GL_BGR_EXT ? 2 : 0, b = 2 - r, bytes = F_BYTES(t->format);
+    BOOL opaque = t->base == GL_RGB || size == 3;
+    DWORD pixel, row, skip;
+    if (type != GL_UNSIGNED_BYTE || size < 3 || format == GL_ABGR_EXT || t->inverted || (t->base != GL_RGB && t->base != GL_RGBA) ||
+        t->format == F_P8 || !plain_transfer() || !picture_layout(&gc->unpack, w, format, type, &pixel, &row, &skip))
+        return FALSE;
+    p += skip;
+    for (int i = 0; i < h; i++, p += row) {
+        const BYTE *c = p;
+        WORD *o = (WORD *)(l->data + ((y + i) * l->w + x) * bytes);
+        DWORD *d = (DWORD *)o;
+#define EACH(to, v) for (int k = w; k--; c += size) *to++ = (__typeof__(*to))(v)
+        switch (t->format) {
+        case F_565: EACH(o, (c[r] & 0xF8) << 8 | (c[1] & 0xFC) << 3 | c[b] >> 3); break;
+        case F_1555:
+            if (opaque)
+                EACH(o, 0x8000 | (c[r] & 0xF8) << 7 | (c[1] & 0xF8) << 2 | c[b] >> 3);
+            else
+                EACH(o, (c[3] & 0x80) << 8 | (c[r] & 0xF8) << 7 | (c[1] & 0xF8) << 2 | c[b] >> 3);
+            break;
+        case F_4444:
+            if (opaque)
+                EACH(o, 0xF000 | (c[r] & 0xF0) << 4 | (c[1] & 0xF0) | c[b] >> 4);
+            else
+                EACH(o, (c[3] & 0xF0) << 8 | (c[r] & 0xF0) << 4 | (c[1] & 0xF0) | c[b] >> 4);
+            break;
+        case F_8888:
+            if (opaque)
+                EACH(d, 0xFF000000 | (DWORD)c[r] << 16 | (DWORD)c[1] << 8 | c[b]);
+            else
+                EACH(d, (DWORD)c[3] << 24 | (DWORD)c[r] << 16 | (DWORD)c[1] << 8 | c[b]);
+            break;
+        }
+#undef EACH
+    }
+    touched(l, y, h);
+    return TRUE;
+}
+
 /* bytes that are palette numbers already */
 static void store_indices(LEVEL *l, int x, int y, int w, int h, GLenum type, const BYTE *p)
 {
@@ -619,12 +667,7 @@ static void store_indices(LEVEL *l, int x, int y, int w, int h, GLenum type, con
     p += skip;
     for (int i = 0; i < h; i++)
         CopyMemory(l->data + (y + i) * l->w + x, p + (DWORD)i * row, (DWORD)w);
-    if (!l->dirty)
-        l->y0 = y, l->y1 = y + h;
-    if (y < l->y0) l->y0 = y;
-    if (y + h > l->y1) l->y1 = y + h;
-    l->dirty = 1;
-    gc->dirty |= D_STATE;
+    touched(l, y, h);
 }
 
 static void tex_image(GLenum target, int level, GLint internal, int w, int h, int border, GLenum format, GLenum type, const void *data)
@@ -642,6 +685,8 @@ static void tex_image(GLenum target, int level, GLint internal, int w, int h, in
         store_indices(l, 0, 0, l->w, l->h, type, data);
         return;
     }
+    if (!border && quick_store(t, l, 0, 0, w, h, format, type, data))
+        return;
     if (!(c = unpack_picture(w, h, format, type, data)))
         return;
     store(t, l, 0, 0, l->w, l->h, c + (border ? (h > 1 ? w : 0) + 1 : 0) * 4, (DWORD)w * 4);
@@ -684,6 +729,8 @@ static void tex_part(GLenum target, int level, int x, int y, int w, int h, GLenu
         store_indices(l, x, y, w, h, type, data);
         return;
     }
+    if (quick_store(t, l, x, y, w, h, format, type, data))
+        return;
     if (!(c = unpack_picture(w, h, format, type, data)))
         return;
     store(t, l, x, y, w, h, c, (DWORD)w * 4);

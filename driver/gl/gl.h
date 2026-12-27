@@ -175,6 +175,7 @@ typedef struct GC {
 #define D_PIPE    4                     /* which steps vertices need */
 #define D_VIEW    8                     /* viewport, scissor, depth range */
 #define D_LIGHT   16
+#define D_QUADS   32                    /* the chip has chip_quad_states() instead */
 #define D_ALL     0xFFFFFFFF
 
 extern GC *contexts;
@@ -364,6 +365,7 @@ void chip_wait(void);
 BOOL chip_swap(WIN *w);
 void chip_clear(GLbitfield mask);
 void chip_drop(TEX *t);                 /* its surfaces, not the picture */
+WORD *chip_lines(int n);                /* a list of n lines, two indices each, complete */
 WORD *chip_triangles(int n);            /* room for n triangles in the list; NULL is impossible */
 void chip_quad_states(TEX *t, BOOL blend_alpha);     /* for pixels.c: a window_quad() of t follows */
 BYTE *chip_lock(BOOL depth, int *pitch);

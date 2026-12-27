@@ -100,6 +100,13 @@ WORD *chip_triangles(int n)
     return chip.index;
 }
 
+WORD *chip_lines(int n)
+{
+    WORD *w = command(D3DDP2OP_INDEXEDLINELIST2, (DWORD)n, 2 + 4 * (DWORD)n);
+    w[0] = 0;
+    return w + 1;
+}
+
 static void rs(DWORD state, DWORD value)
 {
     DWORD *p;
@@ -944,12 +951,21 @@ void chip_states(void)
  * fog, the rest of its states stays. */
 void chip_quad_states(TEX *t, BOOL blend_alpha)
 {
+    static const TEX *last;
+    static BOOL last_alpha;
+    if ((gc->dirty & (D_STATE | D_QUADS)) == D_QUADS && t == last && blend_alpha == last_alpha && t->nsurface && !t->level[0].dirty &&
+        target == gc->win && !lost)
+        return;                         /* letter after letter */
     chip_states();                      /* target, scissor, depth, blending */
+    gc->dirty |= D_STATE;
     if (!chip.draws)
         return;
-    gc->dirty |= D_STATE;
+    gc->dirty = (gc->dirty & ~(DWORD)D_STATE) | D_QUADS;
+    last = t;
+    last_alpha = blend_alpha;
     if (!surface_of(t)) {
         chip.draws = FALSE;
+        gc->dirty |= D_STATE;
         return;
     }
     chip.unit[0] = 0;

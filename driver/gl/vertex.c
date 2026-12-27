@@ -314,11 +314,11 @@ static BOOL ready(BOOL varies)
 {
     BOOL flat;
     if (gc->render == GL_RENDER) {
-        if (RARELY(gc->dirty & D_STATE)) {
+        if (RARELY(gc->dirty & (D_STATE | D_QUADS))) {
             chip_states();
             if (!gc->win)
                 return FALSE;
-            gc->dirty &= ~(DWORD)D_STATE;
+            gc->dirty &= ~(DWORD)(D_STATE | D_QUADS);
             gc->dirty |= D_PIPE;
         } else if (RARELY(chip.blend_env) && !gc->s.on[E_LIGHTING]) {
             chip_states();              /* which way depends on the colour */
@@ -1249,6 +1249,16 @@ static void quick_primitive(GLenum mode, const WORD *x, int n, int base)
     }
 }
 
+static void quick_lines(GLenum mode, const WORD *x, int n, int base)
+{
+    int step = mode == GL_LINES ? 2 : 1, end = mode == GL_LINE_LOOP ? n : n - 1, count = n < 2 ? 0 : mode == GL_LINES ? n / 2 : end;
+    WORD *o = count ? chip_lines(count) : NULL;
+    for (int i = 0; i < end && count; i += step, o += 2) {
+        o[0] = (WORD)(base + X(i + 1 < n ? i + 1 : 0));         /* the second one's colour counts */
+        o[1] = (WORD)(base + X(i));
+    }
+}
+
 /* a piece of a primitive: nv vertices, n of them or of the numbers x to draw */
 static void draw(GLenum mode, const BATCH *b, int nv, const WORD *x, int n)
 {
@@ -1284,6 +1294,10 @@ static void draw(GLenum mode, const BATCH *b, int nv, const WORD *x, int n)
             chip.nv = cur_top;
         return;
     }
+    if (thin && mode != GL_POINTS && !(c & C_CUT) && gc->render == GL_RENDER && gc->s.line.width < 1.5f) {
+        quick_lines(mode, x, n, cur_base);
+        return;
+    }
     slow_primitive(mode, x, n);
 }
 
@@ -1308,7 +1322,7 @@ static BYTE has_w;                      /* some vertex had one that is not 1 */
 static void draw_iv(GLenum mode, int n)
 {
     BATCH b;
-    if (gc->dirty & D_STATE && !ready(gc->varies))      /* which texture is where */
+    if (gc->dirty & (D_STATE | D_QUADS) && !ready(gc->varies))      /* which texture is where */
         return;
     iv_batch(&b);
     flags = gc->more ? (const BYTE *)&iv->edge : NULL;
@@ -1330,7 +1344,7 @@ API(void, Begin)(GLenum mode)
         FAIL(GL_INVALID_OPERATION);
     if (mode > GL_POLYGON)
         FAIL(GL_INVALID_ENUM);
-    if (gc->dirty & D_STATE)
+    if (gc->dirty & (D_STATE | D_QUADS))
         ready(FALSE);
     if (gc->dirty & (D_PIPE | D_LIGHT | D_MATRIX | D_VIEW))
         choose();
