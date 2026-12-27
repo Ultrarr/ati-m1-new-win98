@@ -35,8 +35,10 @@ M1INFO *m1;
 volatile DWORD *regs;
 static HINSTANCE self;
 
-static DWORD flip_from;         /* the page a flip takes off the screen */
-static int flip_pending;        /* its vertical blank has not come yet */
+/* The screen and the overlay flip apart from each other. */
+enum { SCREEN, OVERLAY };
+static DWORD flip_from[2];      /* the page a flip takes off the screen */
+static int flip_pending;        /* bits: its vertical blank has not come yet */
 
 /* ------------------------------------------------------------- engine */
 
@@ -93,46 +95,58 @@ static DWORD pix_width(DWORD bytes)
 
 /* -------------------------------------------------------------- flips */
 
-static BOOL flip_waits(void)
+static BOOL flip_waits(int which)
 {
     if (flip_pending && rd(R_CRTC_INT_CNTL) & CRTC_VBLANK_INT)
         flip_pending = 0;
-    return flip_pending;
+    return flip_pending & 1 << which;
 }
 
 /* the page is the one a flip has not taken off the screen yet */
 BOOL still_shown(DWORD lin)
 {
-    return flip_waits() && lin == flip_from;
+    if (__builtin_expect(!flip_pending, 1))
+        return FALSE;
+    return (flip_waits(SCREEN) && lin == flip_from[SCREEN]) || (flip_waits(OVERLAY) && lin == flip_from[OVERLAY]);
+}
+
+static void next_blank(void)
+{
+    /* writing 1 clears the "blank has begun" bit; other events stay */
+    wr(R_CRTC_INT_CNTL, (rd(R_CRTC_INT_CNTL) & CRTC_INT_ENABLES) | CRTC_VBLANK_INT);
 }
 
 static void show(DWORD lin)
 {
-    /* writing 1 clears the "blank has begun" bit; other events stay */
-    wr(R_CRTC_INT_CNTL, (rd(R_CRTC_INT_CNTL) & CRTC_INT_ENABLES) | CRTC_VBLANK_INT);
+    next_blank();
     wr(R_CRTC_OFF_PITCH, place(lin, m1->pitch, m1->bpp / 8));
 }
 
 static DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
 {
     DWORD to = d->lpSurfTarg->lpGbl->fpVidMem;
-    BOOL now = d->dwFlags & DDFLIP_NOVSYNC;     /* benchmarks: whatever the beam does */
+    int which = d->lpSurfCurr->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN;
+    BOOL now = which == SCREEN && d->dwFlags & DDFLIP_NOVSYNC;  /* benchmarks: whatever the beam does */
 
     /* the page must be drawn and the last flip done; DDRAW calls again */
-    if ((!now && flip_waits()) || engine_busy()) {
+    if ((!now && flip_waits(which)) || engine_busy()) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
-    show(to);
-    flip_from = d->lpSurfCurr->lpGbl->fpVidMem;
-    flip_pending = !now;
+    if (which == OVERLAY) {
+        next_blank();
+        overlay_flip(to);
+    } else
+        show(to);
+    flip_from[which] = d->lpSurfCurr->lpGbl->fpVidMem;
+    flip_pending = (flip_pending & ~(1 << which)) | !now << which;
     d->ddRVal = DD_OK;
     return HANDLED;
 }
 
 static DWORD WINAPI GetFlipStatus(STATUSDATA *d)
 {
-    BOOL wait = flip_waits();
+    BOOL wait = flip_waits(d->lpDDSurface && d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN);
     if (d->dwFlags == DDGFS_CANFLIP)
         wait = wait || engine_busy();
     d->ddRVal = wait ? DDERR_WASSTILLDRAWING : DD_OK;
@@ -144,7 +158,7 @@ static DWORD WINAPI FlipToGDISurface(TOGDIDATA *d)
     if (d->dwToGDI) {
         engine_wait();
         show(m1->fb_lin);
-        flip_pending = 0;
+        flip_pending &= ~(1 << SCREEN);
     }
     d->ddRVal = DD_OK;
     return NOTHANDLED;
@@ -180,13 +194,15 @@ static DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
 static DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
 {
     LPDDSURFACEDESC s = d->lpDDSurfaceDesc;
-    const DWORD no = DDSCAPS_OVERLAY | DDSCAPS_ALPHA;
 
     d->ddRVal = DD_OK;
     if (s->ddsCaps.dwCaps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE)) {
         if (!d3d_can_create(s))
             d->ddRVal = DDERR_INVALIDPIXELFORMAT;
-    } else if (s->ddsCaps.dwCaps & no ||
+    } else if (d->bIsDifferentPixelFormat && s->ddpfPixelFormat.dwFlags & DDPF_FOURCC) {
+        if (!yuv_can_create(s))
+            d->ddRVal = DDERR_INVALIDPIXELFORMAT;
+    } else if (s->ddsCaps.dwCaps & (DDSCAPS_OVERLAY | DDSCAPS_ALPHA) ||
         (d->bIsDifferentPixelFormat && (!(s->ddpfPixelFormat.dwFlags & DDPF_RGB) ||
                                         s->ddpfPixelFormat.dwRGBBitCount != m1->bpp)))
         d->ddRVal = DDERR_INVALIDPIXELFORMAT;
@@ -221,14 +237,15 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 
 /* A copy to another size, each pixel from the nearest one. key: the source
  * colour that is not drawn. The chip counts source pixels with 12 bits of
- * fraction. code: the format of the source when it has 8 bits a pixel; or 0.
+ * fraction. code: the format of the source when it is not that of the target,
+ * of 8 bits a pixel or YUY2; or 0.
  * TRUE: done, or nothing to do. */
 BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key,
              DWORD code)
 {
     DWORD w = (DWORD)(to->right - to->left), h = (DWORD)(to->bottom - to->top);
     DWORD sw = (DWORD)(from->right - from->left), sh = (DWORD)(from->bottom - from->top);
-    DWORD each = code ? 1 : bytes;
+    DWORD each = !code ? bytes : code == PACKED_YUY2 ? 2 : 1;
     DWORD at = lin + (DWORD)from->top * pitch + (DWORD)from->left * each - m1->fb_lin;
     DWORD skip = (at & 7) / each, xinc, yinc, xs, ys;
     DWORD format = code ? code : bytes == 2 ? 4 : 6;
@@ -259,7 +276,7 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
     /* from the middle of the first pixel; the register goes to 16 */
     xs = xinc < 24u << 16 ? xinc / 2 : 12u << 16;
     ys = yinc < 24u << 16 ? yinc / 2 : 12u << 16;
-    need(22);
+    need(24);
     if (!bm)
         m1->busy = 1;
     put(R_DP_PIX_WIDTH, pix_width(bytes) | format << 28);
@@ -275,6 +292,10 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
     put(R_SCALE_Y_INC, yinc);
     put(R_SCALE_HACC, ((skip << 16) + xs) & ~15u);
     put(R_SCALE_VACC, ys & ~15u);
+    if (code == PACKED_YUY2) {
+        put(R_SCALE_XUV_INC, xinc / 2 & ~15u);
+        put(R_SCALE_UV_HACC, ((skip << 16) + xs) / 2 & ~15u);
+    }
     if (key) {
         /* unlike the texture unit, the scaler compares 8 bits a colour */
         DWORD k = *key, r = k >> 11 & 31, g = k >> 5 & 63, b = k & 31;
@@ -298,7 +319,8 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     const DWORD known = DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYSRCOVERRIDE |
                         DDBLT_ASYNC | DDBLT_WAIT | DDBLT_DONOTWAIT;
     const DWORD fills = DDBLT_COLORFILL | DDBLT_DEPTHFILL;
-    DWORD bytes = format_of(d->lpDDDestSurface)->dwRGBBitCount / 8;
+    const DDPIXELFORMAT *to = format_of(d->lpDDDestSurface);
+    DWORD bytes = to->dwRGBBitCount / 8, yuv = yuv_format(to), code = 0;
     int w = d->rDest.right - d->rDest.left, h = d->rDest.bottom - d->rDest.top;
     DWORD dop, sop = 0;
     BOOL scaled = FALSE;
@@ -307,23 +329,35 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     /* also when DDRAW has to do it */
     if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
         texels_change(dst->fpVidMem);
-    if (d->dwFlags & ~known || !(d->dwFlags & (fills | DDBLT_ROP)) ||
+    if (yuv)
+        bytes = 2;                          /* programs leave the depth out */
+    if (yuv == PLANAR || (yuv && d->dwFlags & fills) || d->dwFlags & ~known || !(d->dwFlags & (fills | DDBLT_ROP)) ||
         (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
     dop = place(dst->fpVidMem, dst->lPitch, bytes);
     if (!dop)
         return NOTHANDLED;
     if (!(d->dwFlags & fills)) {
-        if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface ||
-            format_of(d->lpDDSrcSurface)->dwRGBBitCount != bytes * 8)
+        const DDPIXELFORMAT *from;
+        if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface)
+            return NOTHANDLED;
+        from = format_of(d->lpDDSrcSurface);
+        code = yuv_format(from);
+        /* The engine reads YUY2, and its other format is not UYVY but Y V Y U,
+         * unlike the overlay's. Nothing is converted to YUV. */
+        if (yuv ? code != yuv : code ? code != PACKED_YUY2 || bytes == 1 : from->dwRGBBitCount != bytes * 8)
             return NOTHANDLED;
         src = d->lpDDSrcSurface->lpGbl;
-        sop = place(src->fpVidMem, src->lPitch, bytes);
+        sop = place(src->fpVidMem, src->lPitch, code ? 2 : bytes);
         sx = d->rSrc.left;
         sy = d->rSrc.top;
         if (!sop)
             return NOTHANDLED;
         scaled = d->rSrc.right - sx != w || d->rSrc.bottom - sy != h;
+        if (yuv && scaled)
+            return NOTHANDLED;
+        if (code && !yuv)
+            scaled = TRUE;                  /* converted on the way */
         if (scaled && dop == sop)           /* it may overlap */
             return NOTHANDLED;
         /* overlapping: from the end that is not overwritten first */
@@ -347,7 +381,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     }
     if (scaled) {
         if (!stretch(dop, bytes, (const RECT *)&d->rDest, src->fpVidMem, (DWORD)src->lPitch, (const RECT *)&d->rSrc,
-                     d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL, 0)) {
+                     d->dwFlags & DDBLT_KEYSRCOVERRIDE ? &d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue : NULL, code)) {
             engine_wait();                  /* DDRAW does it with the CPU */
             return NOTHANDLED;
         }
@@ -395,6 +429,7 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M1INFO *info)
     m1 = info;
     regs = (volatile DWORD *)info->regs_lin;
     flip_pending = 0;
+    overlay_lost();
     info->reinit = 1;
     info->cb.hInstance            = (DWORD)self;
     info->cb.CanCreateSurface     = (DWORD)CanCreateSurface;
@@ -407,6 +442,9 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M1INFO *info)
     info->cb.GetFlipStatus        = (DWORD)GetFlipStatus;
     info->cb.WaitForVerticalBlank = (DWORD)WaitForVerticalBlank;
     info->cb.FlipToGDISurface     = (DWORD)FlipToGDISurface;
+    info->cb.UpdateOverlay        = (DWORD)UpdateOverlay;
+    info->cb.SetOverlayPosition   = (DWORD)SetOverlayPosition;
+    info->cb.SetColorKey          = (DWORD)SetColorKey;
     d3d_init(&info->cb);
     return 1;
 }

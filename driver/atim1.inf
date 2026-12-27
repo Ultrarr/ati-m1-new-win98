@@ -21,6 +21,7 @@ atim1dd.dll=1
 [Models]
 %Pro%=M1,PCI\VEN_1002&DEV_4750
 %Pro%=M1,PCI\VEN_1002&DEV_4742
+%XL%=M1,PCI\VEN_1002&DEV_4752
 %M1%=M1,PCI\VEN_1002&DEV_4C4D
 %M1%=M1,PCI\VEN_1002&DEV_4C52
 
@@ -61,4 +62,5 @@ HKR,"MODES\32\1024,768"
 Mfg="ati-m1-new-win98"
 Disk="ATIM1 driver"
 Pro="ATI Rage Pro (atim1)"
+XL="ATI Rage XL (atim1)"
 M1="ATI Rage Mobility M1 (atim1)"

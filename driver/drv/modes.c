@@ -354,6 +354,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
     m1->bm_tail = 0;
     wScreenPitch = m->pitch / (m->bpp / 8);
     m1->reinit = 1;
+    *(volatile DWORD FAR *)MAKELP( (WORD)m1->regs_sel, ((WORD)m1->regs_lin & 0xFFF) + R_OVERLAY_SCALE_CNTL ) = OVERLAY_OFF;
     m1->width  = m->w;
     m1->height = m->h;
     m1->bpp    = m->bpp;

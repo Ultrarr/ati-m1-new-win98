@@ -352,9 +352,6 @@ static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
 }
 
 /* DDRAW's heap manager (dmemmgr.h) */
-typedef struct { DWORD start, pitch, reserved[2]; } ALIGNMENT;
-DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
-DECLSPEC_IMPORT void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
 #define IN_AGP(l)       ((l)->ddsCaps.dwCaps & DDSCAPS_NONLOCALVIDMEM)
 
 static LPVIDMEM heap_of(LPDDRAWI_DIRECTDRAW_GBL dd, BOOL nonlocal)
@@ -420,7 +417,8 @@ static int find_chain(SURF *t, BOOL wide)
  * A chain gets one block. The chip's own memory is the faster one: DDRAW
  * asks for AGP memory first, and gets it when the other is full.
  *
- * dwReserved1 marks a surface as ours; the first of a chain has the block. */
+ * dwReserved1 marks a surface as ours; the first of a chain has the block.
+ * Pictures in YUV have a block each. */
 DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_LCL l = d->lplpSList[0];
@@ -431,6 +429,10 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
     BOOL nonlocal;
 
     d->ddRVal = DD_OK;
+    if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY)) && yuv_format(format_of(l))) {
+        yuv_place(d, heap_of(d->lpDD, FALSE));
+        return HANDLED;
+    }
     if (!(caps & DDSCAPS_TEXTURE) || caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || !bits)
         return NOTHANDLED;
     for (DWORD i = 0; i < d->dwSCnt; i++) {
@@ -581,6 +583,7 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
     LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSurface;
     DWORD pid = GetCurrentProcessId();
 
+    overlay_hide(l);
     for (int i = 0; i < CONTEXTS; i++) {
         CONTEXT3D *c = &contexts[i];
         if (c->id && c->pid == pid && (c->rt == l || c->zb == l)) {

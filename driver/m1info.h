@@ -4,7 +4,8 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   6
+#define M1_VERSION   7
+#define OV_WIDTH     720        /* the most pixels across in a picture for the overlay */
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M1_PAGES     4          /* 4 KiB pages allocated in all */
@@ -37,9 +38,15 @@ typedef struct {
     DWORD CanCreateSurface, CreateSurface, DestroySurface;
     DWORD Lock, Unlock, Blt, GetBltStatus, Flip, GetFlipStatus;
     DWORD WaitForVerticalBlank, FlipToGDISurface, SetExclusiveMode;
+    DWORD UpdateOverlay, SetOverlayPosition, SetColorKey;
     DWORD GetDriverInfo;
     DWORD d3d_global, d3d_callbacks;    /* D3DHAL_GLOBALDRIVERDATA, D3DHAL_CALLBACKS */
 } M1CB32;
+
+/* The Mobility chips and the Rage XL take the three planes of YV12 from three
+ * addresses, the Rage Pro and LT Pro do not. */
+#define M1_HAS_PLANES(m1) ((m1)->chip == 0x4C4D || (m1)->chip == 0x4C52 || (m1)->chip == 0x4C4E || \
+                           (m1)->chip == 0x4C53 || (m1)->chip == 0x4752)
 
 typedef struct {
     DWORD version;
@@ -65,6 +72,8 @@ typedef struct {
 
 /* Registers, offsets from regs_lin. Names and values as in the MIT-licensed
  * drivers of DRM and X.org. */
+#define R_OVERLAY_SCALE_CNTL 0x024
+#define   OVERLAY_OFF        0x80000000ul
 #define R_AGP_BASE           0x148
 #define R_AGP_CNTL           0x14C      /* the aperture's size */
 #define R_BM_GUI_TABLE       0x1B8
@@ -130,6 +139,8 @@ typedef struct {
 #define R_SCALE_3D_CNTL      0x5FC
 #define   SCALE_NEAREST      0x00000141ul   /* scale by repeating pixels, whole colours */
 #define R_SCALE_HACC         0x7C8
+#define R_SCALE_XUV_INC      0x7D8      /* the same two for U and V, that two pixels share */
+#define R_SCALE_UV_HACC      0x7E0
 #define R_HOST_CNTL          0x640
 #define   HOST_BYTE_ALIGN    0x00000001ul
 #define R_BM_GUI_TABLE_CMD   0x64C

@@ -91,7 +91,7 @@ def inf(b, build):
     copied = [s.strip().lower() for s in parts["m1.copy"].split("\n") if s.strip()]
     check(sorted(files) == sorted(copied), "atim1.inf copies the files that it lists")
     check(all((build / f).is_file() for f in files), f"the files of atim1.inf are built ({', '.join(files)})")
-    for dev in ("4C4D", "4C52", "4750", "4742"):
+    for dev in ("4C4D", "4C52", "4750", "4742", "4752"):
         check(f"PCI\\VEN_1002&DEV_{dev}" in t, f"atim1.inf knows the card 1002:{dev}")
 
 

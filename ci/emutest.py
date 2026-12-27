@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Runs the driver on win98rw in 86Box: Pentium MMX 200, Rage Pro PCI, 8 MB.
+"""Runs the driver on win98rw in 86Box: Pentium MMX 200, Rage Pro PCI, 8 MB;
+the video overlay on a Rage XL, which has that of the Mobility.
 
   emutest.py --box DIR --image win98rw.img --runner RUNNER.EXE --out DIR
              [--driver driver/build --bench bench]
 
-With --driver, one machine installs it from its INF, then each test runs on
+With --driver, one machine for each card installs it from its INF, then each test runs on
 its own copy of that disk, as many at a time as there are processors. Without it only the boot to
-the desktop is checked. Needs mtools. Exit code 1: a test failed; the logs and
+the desktop is checked. Needs mtools and Pillow. Exit code 1: a test failed; the logs and
 a picture of each failed machine's screen stay in --out.
 """
 import argparse
@@ -24,10 +25,20 @@ from pathlib import Path
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
 DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
-            "texture_switch": "d31d7ee4", "texture_upload": "adea73ef"}
+            "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "texture_upload": "adea73ef"}
+
+PRO, XL = "mach64_ragepro_pci", "mach64_ragexl_pci"
+# What OVTEST shows: colours (red 1, green 2, blue 4) in the middle of the
+# quarters of the middle, then of those of the upper left and lower right part
+RGBW, YBRG, KEY, GREEN, NO = (1, 2, 4, 7), (3, 4, 1, 2), (5,) * 4, (2,) * 4, (0,) * 4
+SHOWN = {"key": (RGBW, NO, NO), "flip": (YBRG, NO, NO), "corner": (KEY, YBRG, NO), "moved": (KEY, NO, YBRG),
+         "part": (GREEN, NO, NO), "hidden": (KEY, NO, NO), "UYVY": (RGBW, NO, NO), "YV12": (RGBW, NO, NO),
+         "IYUV": (RGBW, NO, NO), "released": (KEY, NO, NO)}
+
+ON_XL = ("overlay16", "overlay32")
 
 CONFIG = """[General]
 vid_renderer = sdl_software
@@ -46,7 +57,7 @@ fpu_type = internal
 time_sync = local
 
 [Video]
-gfxcard = mach64_ragepro_pci
+gfxcard = {card}
 
 [ATI 3D Rage Pro PCI]
 memory = 8
@@ -84,7 +95,7 @@ def mtool(*args, data=None):
 
 
 class Machine:
-    def __init__(self, a, name, disk):
+    def __init__(self, a, name, disk, card=PRO):
         self.dir = (a.out / name).resolve()
         shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
@@ -92,7 +103,7 @@ class Machine:
         self.disk = self.dir / "disk.img"
         subprocess.run(["cp", "--sparse=always", disk, self.disk], check=True)
         cyl = self.disk.stat().st_size // (63 * 16 * 512)
-        (self.dir / "86box.cfg").write_text(CONFIG.format(cyl=cyl, disk=self.disk))
+        (self.dir / "86box.cfg").write_text(CONFIG.format(cyl=cyl, disk=self.disk, card=card))
         self.log = self.dir / "e9.log"
         self.proc = None
 
@@ -130,11 +141,16 @@ class Machine:
                 [self.box / "86Box", "-R", self.box / "roms", "-P", self.dir, "-N",
                  "--automation", f"unix:{self.dir}/a.sock"],
                 env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
-        t0, key, ok = time.time(), 0.0, False
+        t0, key, ok, looks = time.time(), 0.0, False, 0
         try:
             while time.time() - t0 < timeout and self.proc.poll() is None:
                 time.sleep(0.5)
                 log = self.text()
+                shown = [s.split()[-1] for s in log.splitlines() if s.startswith("OVTEST: look ")]
+                if len(shown) > looks:      # it stays for 3 seconds
+                    looks = len(shown)
+                    time.sleep(1)
+                    self.ask(f"screenshot {self.dir}/{shown[-1]}.png")
                 if "PANIC" in log:
                     break
                 if end in log:
@@ -159,9 +175,9 @@ class Machine:
         return ok
 
 
-def install(a):
+def install(a, card=PRO):
     """a disk with the driver installed by win98rw's own DRVINST"""
-    m = Machine(a, "install", a.image)
+    m = Machine(a, "install" if card == PRO else "install-xl", a.image, card)
     m.put(SAY, "/SAY.COM")
     m.put(a.runner, "/RUNNER.EXE")
     if a.driver:
@@ -196,8 +212,31 @@ def pictures(log):
     return ok
 
 
+def overlays(m):
+    """the screenshots have the overlay's picture where it should be"""
+    from PIL import Image
+    ok = True
+    for name, want in SHOWN.items():
+        file = m.dir / f"{name}.png"
+        if not file.exists():
+            print(f"{m.name}: no screenshot of {name}")
+            ok = False
+            continue
+        im = Image.open(file).convert("RGB")
+        w, h = im.size
+        got = []
+        for x0, y0, size in ((w // 4, h // 4, 2), (0, 0, 4), (w * 3 // 4, h * 3 // 4, 4)):
+            pixels = [im.getpixel((x0 + w * i // (size * 4), y0 + h * j // (size * 4))) for j in (1, 3) for i in (1, 3)]
+            got.append(tuple((r > 127) + 2 * (g > 127) + 4 * (b > 127) for r, g, b in pixels))
+        if tuple(got) != want:
+            print(f"{m.name}: {name} shows {got}, should be {want}")
+            ok = False
+    return ok
+
+
 def test(a, base, name, lines, want, timeout):
-    m = Machine(a, name, base.disk)
+    m = Machine(a, name, base[name in ON_XL].disk, XL if name in ON_XL else PRO)
+    base = base[name in ON_XL]
     if (base.dir / "nvr").is_dir():
         shutil.copytree(base.dir / "nvr", m.dir / "nvr")
     if a.bench:
@@ -210,6 +249,8 @@ def test(a, base, name, lines, want, timeout):
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
     if name == "d3bench":
         ok = pictures(log) and ok
+    if name.startswith("overlay"):
+        ok = overlays(m) and ok
     return name, ok, m
 
 
@@ -221,7 +262,7 @@ def main():
         p.add_argument("--" + o, type=Path)
     a = p.parse_args()
 
-    base = install(a)
+    base = [install(a), install(a, XL)] if a.driver else [install(a)]
     if a.driver:
         tests = [
             ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 8000"], ["DDTEST: PASS, 16 bpp"], 240),
@@ -235,6 +276,8 @@ def main():
             ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
             ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
             ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
+            ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
+            ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
         ]
     else:
@@ -244,11 +287,12 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()
-    base.disk.unlink()
+    for m in base:
+        m.disk.unlink()
     return failed > 0
 
 
