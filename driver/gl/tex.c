@@ -508,7 +508,7 @@ API(void, BindTexture)(GLenum target, GLuint name)
         FAIL(GL_INVALID_OPERATION);
     *to = t;
     if (gc->s.on[E_TEXTURE_1D + gc->s.tex.active * E_UNIT] || gc->s.on[E_TEXTURE_2D + gc->s.tex.active * E_UNIT])
-        gc->dirty |= D_STATE;
+        gc->dirty |= D_BIND;
 }
 API(void, PrioritizeTextures)(GLsizei n, const GLuint *names, const GLclampf *p)
 {

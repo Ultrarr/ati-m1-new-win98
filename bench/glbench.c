@@ -2,7 +2,7 @@
  * for some time in a window of 160x120, so that the processor and not the
  * chip is what counts, and counts them.
  *   /B 16|32    depth (16)         /T n  milliseconds a test (700)
- *   /W n        only test n
+ *   /W n        only test n        /I n  wglSwapIntervalEXT(n)
  * Log: C:\GLBENCH.LOG and port E9.
  * SPDX-License-Identifier: MIT */
 #include <windows.h>
@@ -15,7 +15,7 @@
 #define W 160
 #define H 120
 static FILE *f;
-static int bpp = 16, ms = 700, only;
+static int bpp = 16, ms = 700, only, interval = -1;
 static HDC dc;
 
 static void say(const char *fmt, ...)
@@ -180,6 +180,34 @@ static void two_textures(void)
     glDisable(GL_TEXTURE_2D);
     ActiveTexture(GL_TEXTURE0_ARB);
 }
+/* as Quake II draws its walls: each polygon with a texture and a light map */
+static void walls(void)
+{
+    if (!MultiTexCoord2f)
+        return;
+    ActiveTexture(GL_TEXTURE1_ARB);
+    glEnable(GL_TEXTURE_2D);
+    ActiveTexture(GL_TEXTURE0_ARB);
+    glEnable(GL_TEXTURE_2D);
+    for (int i = 0; i < 576; i++) {
+        float x = (float)(i % 24) / 24 - 0.5f, y = (float)(i / 24) / 24 - 0.5f;
+        glBindTexture(GL_TEXTURE_2D, tex[i & 15]);
+        ActiveTexture(GL_TEXTURE1_ARB);
+        glBindTexture(GL_TEXTURE_2D, tex[16 + (i / 3 & 7)]);
+        ActiveTexture(GL_TEXTURE0_ARB);
+        glBegin(GL_POLYGON);
+        for (int k = 0; k < 4; k++) {
+            float s = k == 1 || k == 2, t = k > 1;
+            MultiTexCoord2f(GL_TEXTURE0_ARB, s, t);
+            MultiTexCoord2f(GL_TEXTURE1_ARB, s, t);
+            glVertex2f(x + 0.04f * s, y + 0.04f * t);
+        }
+        glEnd();
+    }
+    ActiveTexture(GL_TEXTURE1_ARB);
+    glDisable(GL_TEXTURE_2D);
+    ActiveTexture(GL_TEXTURE0_ARB);
+}
 static void arrays_on(BOOL normals)
 {
     glEnableClientState(GL_VERTEX_ARRAY);
@@ -339,7 +367,7 @@ static const struct { const char *name; void (*f)(void); } tests[] = {
     { "vertex arrays", elements }, { "one light", light_one }, { "three lights", light_three }, { "fog", fog },
     { "clipped", clipped }, { "display list", list }, { "many textures", many_textures }, { "many states", many_states },
     { "small uploads", upload }, { "large upload", large_upload }, { "text", text }, { "lines", lines }, { "points", points },
-    { "glDrawPixels", draw_pixels }, { "glReadPixels", read_pixels } };
+    { "glDrawPixels", draw_pixels }, { "glReadPixels", read_pixels }, { "walls, 2 textures", walls } };
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
@@ -358,6 +386,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
             case 'B': bpp = atoi(p + 2); break;
             case 'T': ms = atoi(p + 2); break;
             case 'W': only = atoi(p + 2); break;
+            case 'I': interval = atoi(p + 2); break;
             }
     f = fopen("C:\\GLBENCH.LOG", "wb");
     m.dmBitsPerPel = (DWORD)bpp;
@@ -377,6 +406,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     ActiveTexture = (PFNGLACTIVETEXTUREARBPROC)wglGetProcAddress("glActiveTextureARB");
     LockArrays = (PFNGLLOCKARRAYSEXTPROC)wglGetProcAddress("glLockArraysEXT");
     UnlockArrays = (PFNGLUNLOCKARRAYSEXTPROC)wglGetProcAddress("glUnlockArraysEXT");
+    if (interval >= 0) {
+        BOOL (WINAPI *SwapInterval)(int) = (BOOL (WINAPI *)(int))wglGetProcAddress("wglSwapIntervalEXT");
+        say("swap interval %d%s", interval, SwapInterval && SwapInterval(interval) ? "" : ": refused");
+    }
     make();
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     for (int i = 0; i < (int)(sizeof tests / sizeof *tests); i++) {

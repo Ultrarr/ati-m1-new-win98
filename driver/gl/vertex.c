@@ -314,11 +314,13 @@ static BOOL ready(BOOL varies)
 {
     BOOL flat;
     if (gc->render == GL_RENDER) {
-        if (RARELY(gc->dirty & (D_STATE | D_QUADS))) {
+        if ((gc->dirty & D_DRAW) == D_BIND && chip_rebind())
+            gc->dirty &= ~(DWORD)D_BIND;
+        else if (RARELY(gc->dirty & D_DRAW)) {
             chip_states();
             if (!gc->win)
                 return FALSE;
-            gc->dirty &= ~(DWORD)(D_STATE | D_QUADS);
+            gc->dirty &= ~(DWORD)D_DRAW;
             gc->dirty |= D_PIPE;
         } else if (RARELY(chip.blend_env) && !gc->s.on[E_LIGHTING]) {
             chip_states();              /* which way depends on the colour */
@@ -1322,7 +1324,7 @@ static BYTE has_w;                      /* some vertex had one that is not 1 */
 static void draw_iv(GLenum mode, int n)
 {
     BATCH b;
-    if (gc->dirty & (D_STATE | D_QUADS) && !ready(gc->varies))      /* which texture is where */
+    if (gc->dirty & D_DRAW && !ready(gc->varies))      /* which texture is where */
         return;
     iv_batch(&b);
     flags = gc->more ? (const BYTE *)&iv->edge : NULL;
@@ -1344,7 +1346,7 @@ API(void, Begin)(GLenum mode)
         FAIL(GL_INVALID_OPERATION);
     if (mode > GL_POLYGON)
         FAIL(GL_INVALID_ENUM);
-    if (gc->dirty & (D_STATE | D_QUADS))
+    if (gc->dirty & D_DRAW)
         ready(FALSE);
     if (gc->dirty & (D_PIPE | D_LIGHT | D_MATRIX | D_VIEW))
         choose();
