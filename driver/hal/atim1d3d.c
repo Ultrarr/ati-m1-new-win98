@@ -57,6 +57,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define S3_SHADE        (3u << 6)
 #define S3_BLEND        (1u << 11)
 #define S3_FOG          (2u << 11)
+#define S3_SATURATE     (1u << 13)      /* the source's factor at most 1 - the target's alpha */
 #define S3_SRC(f)       ((DWORD)(f) << 16)
 #define S3_DST(f)       ((DWORD)(f) << 19)
 #define S3_REPLACE      (0u << 22)
@@ -69,6 +70,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define S3_TEX_ALPHA    (1u << 30)
 /* TEX_CNTL */
 #define TC_LOD_BIAS(n)  (n)             /* subtracted from the level, in sixteenths */
+#define TC_FACTOR(n)    ((DWORD)(n) << 4)   /* of the second texture when blending, in sixteenths */
 #define TC_COMPOSITE    (1u << 8)
 #define TC_COMBINE(n)   ((DWORD)(n) << 9)   /* 0 blend, 1 modulate, 2 add after lighting */
 #define TC_C_MIN_LINEAR (1u << 11)
@@ -108,6 +110,9 @@ void *memcpy(void *d, const void *s, size_t n)
 /* ------------------------------------------------------------ formats */
 
 #define CI8 2                           /* numbers of colours in a palette */
+#define RGB332 7
+#define Y8 8                            /* grey */
+#define ONE_BYTE(chip) ((chip) == CI8 || (chip) == RGB332 || (chip) == Y8)
 typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
 static const FORMAT texture_formats[] = {
     { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
@@ -117,17 +122,20 @@ static const FORMAT texture_formats[] = {
     { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
     { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
     { 8,  0,          0xE0,     0x1C,   0x03,   7 },
+    { 8,  0,          0xFF,     0,      0,      Y8 },
     { 8,  0,          0,        0,      0,      CI8 },
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
 
 static const FORMAT *find_format(const DDPIXELFORMAT *p)
 {
+    if (p->dwFlags & DDPF_LUMINANCE)    /* the depth and mask are in the same places */
+        return p->dwRGBBitCount == 8 && p->dwRBitMask == 0xFF && !(p->dwFlags & DDPF_ALPHAPIXELS) ? &texture_formats[NFORMATS - 2] : NULL;
     if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_ZBUFFER))
         return NULL;
     if (p->dwFlags & DDPF_PALETTEINDEXED8)
         return p->dwRGBBitCount == 8 ? &texture_formats[NFORMATS - 1] : NULL;
-    for (DWORD i = 0; i < NFORMATS; i++) {
+    for (DWORD i = 0; i < NFORMATS - 2; i++) {
         const FORMAT *f = &texture_formats[i];
         if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
             f->a == (p->dwFlags & DDPF_ALPHAPIXELS ? p->dwRGBAlphaBitMask : 0))
@@ -792,6 +800,9 @@ static struct {
     BOOL flat, affine;
     BOOL white;                 /* the vertex has no colour: ocolor is any dword */
     BOOL twice, add, fogged, specular;  /* for V_MIXED */
+    BOOL mix;                   /* the texture's weight is a constant or the vertex's alpha, the added colour has the rest */
+    DWORD weight_and, weight_xor;       /* from the vertex's colour */
+    BOOL table_fog;             /* the fog comes from the depth */
     DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
     DWORD cull_mask, cull_sign; /* the same for the sign of the area */
     DWORD fog;
@@ -814,7 +825,7 @@ static const BYTE dst_factor[14] = { 0, 0, 1, 2, 3, 4, 5, 6, 7, 1, 0, 0, 5, 4 };
 
 /* what a stage's operation takes: the texture, the vertex's (or constant)
  * colour, their product and so on */
-enum { VERTEX, TEXEL, PRODUCT, PRODUCT2, SUM, DECAL };
+enum { VERTEX, TEXEL, PRODUCT, PRODUCT2, SUM, DECAL, SMOOTH, WEIGHED };
 
 static int kind(DWORD op, DWORD a1, DWORD a2, DWORD *other)
 {
@@ -838,8 +849,12 @@ static int kind(DWORD op, DWORD a1, DWORD a2, DWORD *other)
     switch (op) {
     case D3DTOP_MODULATE2X: case D3DTOP_MODULATE4X:
         return PRODUCT2;
-    case D3DTOP_ADD: case D3DTOP_ADDSIGNED: case D3DTOP_ADDSMOOTH:
+    case D3DTOP_ADD: case D3DTOP_ADDSIGNED:
         return SUM;
+    case D3DTOP_ADDSMOOTH:              /* a + b - a * b */
+        return SMOOTH;
+    case D3DTOP_BLENDFACTORALPHA: case D3DTOP_BLENDDIFFUSEALPHA:
+        return WEIGHED;
     case D3DTOP_BLENDTEXTUREALPHA: case D3DTOP_BLENDTEXTUREALPHAPM:
         return t1 ? DECAL : PRODUCT;
     }
@@ -871,7 +886,8 @@ static void zeros(DWORD part) { vs.and &= ~part; vs.or &= ~part; }
 
 static BOOL two_textures(DWORD op)
 {
-    return op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA;
+    return op == D3DTOP_MODULATE || op == D3DTOP_MODULATE2X || op == D3DTOP_ADD || op == D3DTOP_BLENDTEXTUREALPHA ||
+           op == D3DTOP_BLENDFACTORALPHA;
 }
 
 static SURF *texture(const CONTEXT3D *c, int stage)
@@ -888,6 +904,7 @@ typedef struct {
     int tex;                    /* the stage whose texture the first operation takes */
     DWORD op, a1, a2;           /* that operation */
     DWORD second;               /* the operation with stage 1's texture, or DISABLE */
+    BOOL flip;                  /* stage 1's texture is its second argument */
     BOOL off;                   /* it is not quite what the stages say */
 } STEPS;
 typedef struct { STEPS colour, alpha; SURF *t[2]; } PLANS;
@@ -906,7 +923,7 @@ static void plan_one(const CONTEXT3D *c, SURF *const t[2], int from, STEPS *p)
     p->a1 = s0[1];
     p->a2 = s0[2];
     p->second = D3DTOP_DISABLE;
-    p->off = FALSE;
+    p->off = p->flip = FALSE;
     if (c->tss[0][D3DTSS_COLOROP] == D3DTOP_DISABLE || c->tss[1][D3DTSS_COLOROP] == D3DTOP_DISABLE || op == D3DTOP_DISABLE)
         return;
     if (op == D3DTOP_SELECTARG2)
@@ -933,7 +950,9 @@ static void plan_one(const CONTEXT3D *c, SURF *const t[2], int from, STEPS *p)
     } else if (t1 || t2) {
         if (k0 != VERTEX) {
             p->second = op;
-            p->off = not || (op != D3DTOP_MODULATE && op != D3DTOP_ADD && op != D3DTOP_BLENDTEXTUREALPHA) ||
+            p->flip = !t1;
+            p->off = not || (op != D3DTOP_MODULATE && op != D3DTOP_ADD && op != D3DTOP_BLENDTEXTUREALPHA && op != D3DTOP_BLENDFACTORALPHA) ||
+                     (op == D3DTOP_BLENDFACTORALPHA && k0 != TEXEL) ||
                      (k0 != TEXEL && k0 != PRODUCT && !(k0 == PRODUCT2 && op == D3DTOP_MODULATE)) ||
                      (op == D3DTOP_BLENDTEXTUREALPHA && (k0 != TEXEL || !t1));
             return;
@@ -1025,6 +1044,21 @@ static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha
         add_it();
         ones(RGB_BITS);
         return r | S3_MODULATE;
+    case SMOOTH:                        /* a * (1 - b) + b */
+        add_it();
+        if (vs.and & RGB_BITS)
+            vs.xor ^= RGB_BITS;
+        else
+            vs.or ^= RGB_BITS;
+        return r | S3_MODULATE;
+    case WEIGHED: {
+        BOOL constant = p->colour.op == D3DTOP_BLENDFACTORALPHA;
+        add_it();
+        vs.mix = 1;
+        vs.weight_and = constant ? 0 : 255;
+        vs.weight_xor = (constant ? factor >> 24 : 0) ^ (IS(p->colour.a1, D3DTA_TEXTURE) ? 0 : 255);
+        return r | S3_MODULATE;
+    }
     case DECAL:
         return S3_TEXTURE | S3_TEX_ALPHA | S3_DECAL;
     case PRODUCT2:
@@ -1055,10 +1089,28 @@ static DWORD levels(const DWORD *s, const SURF *t, DWORD low, DWORD size)
     return r3;
 }
 
-/* the registers of a texture, or two */
-static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
+/* What the chip subtracts from the level: 0 to 15 sixteenths. It takes the
+ * next level as soon as the texture is any smaller, Direct3D the nearest
+ * one, hence the 6. */
+static DWORD lod_bias(const DWORD *s)
 {
-    const DWORD *s = c->tss[stage], *s2 = c->tss[1];
+    union { DWORD d; float f; } bias = { s[D3DTSS_MIPMAPLODBIAS] };
+    int n = 0;
+
+    if (s[D3DTSS_MIPFILTER] <= D3DTFP_NONE)
+        return 0;
+    if (s[D3DTSS_MIPFILTER] == D3DTFP_POINT &&
+        (bias.d || (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR) == (s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR)))
+        n = 6;
+    if (bias.d)
+        n += bias.f <= -1 ? 16 : bias.f >= 1 ? -16 : -(int)(bias.f * 16);
+    return TC_LOD_BIAS((DWORD)(n < 0 ? 0 : n > 15 ? 15 : n));
+}
+
+/* the registers of a texture, or two */
+static DWORD textures(const CONTEXT3D *c, const PLANS *p, const SURF *t, const SURF *t2, DWORD *r3, DWORD *widths)
+{
+    const DWORD *s = c->tss[p->colour.tex], *s2 = c->tss[1];
     DWORD cntl = 0, low, size = 0;
 
     *widths |= (DWORD)t->chip << 28;
@@ -1068,11 +1120,7 @@ static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *
         cntl |= TC_AGP;
     if (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
         *r3 |= S3_MAG_LINEAR;
-    /* The chip takes the next level as soon as the texture is any smaller,
-     * Direct3D the nearest one. */
-    if (s[D3DTSS_MIPFILTER] == D3DTFP_POINT &&
-        (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR) == (s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR))
-        cntl |= TC_LOD_BIAS(6);
+    cntl |= lod_bias(s);
     low = (DWORD)(t->size - (t->levels - 1));
     if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP)
         cntl |= TC_CLAMP_S;
@@ -1080,13 +1128,15 @@ static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *
         cntl |= TC_CLAMP_T;
 
     if (t2) {
-        DWORD low2 = (DWORD)(t2->size - (t2->close - 1)), op = s2[D3DTSS_COLOROP];
+        DWORD low2 = (DWORD)(t2->size - (t2->close - 1)), op = p->colour.second;
+        DWORD part = c->rs[D3DRENDERSTATE_TEXTUREFACTOR] >> 24 ^ (p->colour.flip ? 255 : 0);
         if (low2 > low)         /* one field for both */
             low = low2;
         *widths |= (DWORD)t2->chip << 4;
         size |= (DWORD)t2->lw << 16 | (DWORD)t2->size << 20 | (DWORD)t2->lh << 24;
         cntl |= TC_COMPOSITE | (op == D3DTOP_ADD ? TC_COMBINE(2) :
-                                op == D3DTOP_BLENDTEXTUREALPHA ? TC_C_ALPHA : TC_COMBINE(1));
+                                op == D3DTOP_BLENDTEXTUREALPHA ? TC_C_ALPHA :
+                                op == D3DTOP_BLENDFACTORALPHA ? TC_FACTOR(part < 248 ? (part + 8) >> 4 : 15) : TC_COMBINE(1));
         if (s2[D3DTSS_MINFILTER] >= D3DTFN_LINEAR)
             cntl |= TC_C_MIN_LINEAR;
         if (s2[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
@@ -1104,7 +1154,7 @@ static DWORD textures(const CONTEXT3D *c, int stage, const SURF *t, const SURF *
     if (c->rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
         DWORD key = t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue;
         set(KEYCLR, t->palette && t->chip != CI8 ? colours_of[t->palette - 1][key & 255] : key);
-        set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 7 || t->chip == CI8 ? 0xFF : 0xFFFF);
+        set(KEYMASK, t->chip == 6 ? 0xFFFFFF : ONE_BYTE(t->chip) ? 0xFF : 0xFFFF);
         set(KEY, 2u << 24 | 5);         /* texels equal to it are not drawn */
     } else
         set(KEY, 0);
@@ -1138,7 +1188,7 @@ void texels_change(DWORD lin)
 
 static SURF *shadow(SURF *t)
 {
-    DWORD bytes = 0, start, bits = t->chip == 7 || t->chip == CI8 ? 1 : t->chip == 6 ? 4 : 2;
+    DWORD bytes = 0, start, bits = ONE_BYTE(t->chip) ? 1 : t->chip == 6 ? 4 : 2;
     int from = 0, levels = 0;
     SURF *c;
 
@@ -1267,7 +1317,7 @@ static void make_chain(const CONTEXT3D *c, const PLANS *p)
 
     if (p->colour.second == D3DTOP_DISABLE || c->tss[0][D3DTSS_MIPFILTER] <= D3DTFP_NONE)
         return;
-    if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || t2->chip == 7 || t2->chip == CI8)
+    if (!t || !t2 || t->levels < 2 || t2->levels != 1 || t2->lw < 4 || ONE_BYTE(t2->chip))
         return;
     i = find_chain(t2, FALSE);
     if (i >= 0 && !chains[i].old)
@@ -1311,8 +1361,8 @@ static void make_chain(const CONTEXT3D *c, const PLANS *p)
     shrink(n, t2, (const BYTE *)(t2->ofs[0] - agp.ofs + agp.lin), (BYTE *)chains[i].lin, bytes);
 }
 
-/* The 16-bit copy of a texture that has a palette, new or brought up to
- * date by the chip; the texture itself when it has none; NULL: no memory.
+/* The 16-bit copy of a texture of 8 bits a texel, new or brought up to
+ * date by the chip; the texture itself when it has more; NULL: no memory.
  * Narrow levels come from the last one that is wide enough for the engine. */
 static SURF *wide(const CONTEXT3D *c, SURF *t)
 {
@@ -1322,9 +1372,9 @@ static SURF *wide(const CONTEXT3D *c, SURF *t)
     DWORD from;
     int i, fw, fh;
 
-    if (t->chip != CI8)
+    if (!ONE_BYTE(t->chip))
         return t;
-    if (!t->palette || t->lw < 3)
+    if ((t->chip == CI8 && !t->palette) || t->lw < 3)
         return NULL;
     i = find_chain(t, TRUE);
     if (i >= 0 && !chains[i].old && chains[i].copy.palette == t->palette)
@@ -1363,7 +1413,8 @@ static SURF *wide(const CONTEXT3D *c, SURF *t)
         return NULL;
     if (in_3d)
         leave_3d();
-    load_palette(t->palette);
+    if (t->chip == CI8)
+        load_palette(t->palette);
     from = src->ofs[0];
     fw = src->lw;
     fh = src->lh;
@@ -1377,7 +1428,7 @@ static SURF *wide(const CONTEXT3D *c, SURF *t)
             s.bottom = 1 << (fh = lh);
         }
         if (lw >= 3) {
-            stretch(place(m1->fb_lin + n->ofs[l], 2u << lw, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, CI8);
+            stretch(place(m1->fb_lin + n->ofs[l], 2u << lw, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, t->chip);
             continue;
         }
         for (int y = 0; y < 1 << lh; y++) {
@@ -1387,16 +1438,17 @@ static SURF *wide(const CONTEXT3D *c, SURF *t)
             d.bottom = 1;
             s.top = fh > lh ? y << (fh - lh) : y;
             s.bottom = s.top + 1;
-            stretch(place(m1->fb_lin + (row & ~7u), 128, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, CI8);
+            stretch(place(m1->fb_lin + (row & ~7u), 128, 2), 2, &d, m1->fb_lin + from, 1u << fw, &s, NULL, t->chip);
         }
     }
     return n;
 }
 
-/* Two textures of which one has a palette of its own: both as 16 bits. */
+/* Two textures that do not go together: both must have 8 bits a texel, or
+ * neither, and there is one palette. */
 static BOOL differ(const SURF *t, const SURF *t2)
 {
-    return (t->chip == CI8 || t2->chip == CI8) && (t->chip != t2->chip || t->palette != t2->palette);
+    return ONE_BYTE(t->chip) != ONE_BYTE(t2->chip) || (t->chip == CI8 && t2->chip == CI8 && t->palette != t2->palette);
 }
 
 /* DDRAW reserved the AGP heap: after each mode set */
@@ -1533,8 +1585,12 @@ static BOOL prepare(CONTEXT3D *c)
     owner = c;
     filling = 0;
     bound = NULL;
-    if (t && t->chip == CI8 && !w2)
-        load_palette(t->palette);
+    if (t && !w2) {
+        if (t->chip == CI8)
+            load_palette(t->palette);
+        else if (p.colour.second != D3DTOP_DISABLE && p.t[1]->chip == CI8)
+            load_palette(p.t[1]->palette);
+    }
     widths = target_widths;
     set(SRC, 5 << 8 | 5);               /* colours from the 3D pipe */
     set(MIX, 7 << 16 | 7);
@@ -1543,7 +1599,7 @@ static BOOL prepare(CONTEXT3D *c)
     vs.how = 0;
     vs.xor = vs.or = 0;
     vs.and = 0xFFFFFFFF;
-    vs.twice = vs.add = vs.fogged = vs.white = 0;
+    vs.twice = vs.add = vs.mix = vs.fogged = vs.table_fog = vs.white = 0;
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     vs.cull_mask = vs.cull ? 0x80000000 : 0;
@@ -1563,7 +1619,8 @@ static BOOL prepare(CONTEXT3D *c)
     blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
             (rs[D3DRENDERSTATE_SRCBLEND] != D3DBLEND_ONE || rs[D3DRENDERSTATE_DESTBLEND] != D3DBLEND_ZERO);
     atest = rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
-    fog = rs[D3DRENDERSTATE_FOGENABLE] && vs.ospecular;
+    vs.table_fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
+    fog = rs[D3DRENDERSTATE_FOGENABLE] && (vs.ospecular || vs.table_fog);
     vs.specular = rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular;
     vs.fogged = fog && blend;           /* the chip fogs or blends */
 
@@ -1601,7 +1658,7 @@ static BOOL prepare(CONTEXT3D *c)
             if (op == D3DTOP_ADD && (r3 & S3_LIGHT) == S3_REPLACE)
                 ones(RGB_BITS);         /* this one always takes the vertex's colour */
         }
-        cntl = textures(c, first, t, t2, &r3, &widths);
+        cntl = textures(c, &p, t, t2, &r3, &widths);
         if (!t2 && !first && !rs[D3DRENDERSTATE_COLORKEYENABLE])
             bound = t;
     } else
@@ -1613,7 +1670,7 @@ static BOOL prepare(CONTEXT3D *c)
         DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
         s = s < 14 ? s : 2;
         d = s >= 12 ? s : d < 14 ? d : 1;       /* 12 and 13 name both factors */
-        r3 |= S3_BLEND | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
+        r3 |= S3_BLEND | (s == D3DBLEND_SRCALPHASAT ? S3_SATURATE : 0) | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
     } else if (fog)
         r3 |= S3_FOG;
     if (rs[D3DRENDERSTATE_DITHERENABLE])
@@ -1621,7 +1678,7 @@ static BOOL prepare(CONTEXT3D *c)
     set(SCALE3D, r3);
     set(WIDTHS, widths);
 
-    if (vs.twice || vs.add || vs.fogged)
+    if (vs.twice || vs.add || vs.fogged || vs.table_fog)
         vs.how |= V_MIXED | V_SPECULAR;
     if (!vs.ocolor) {                   /* white; the masks have it, whatever is read */
         vs.or |= ~vs.xor & vs.and;
@@ -1691,19 +1748,53 @@ static inline DWORD mul_rgb(DWORD a, DWORD f)
     return ((a & 0xFF00FF) * f >> 8 & 0xFF00FF) | ((a & 0xFF00) * f >> 8 & 0xFF00);
 }
 
+static float e_to_minus(float x)
+{
+    if (x > 20)
+        return 0;
+    __asm__("fldl2e; fmulp; fld %%st; frndint; fsubr %%st, %%st(1); fxch; f2xm1; fld1; faddp; fscale; fstp %%st(1)"
+            : "=t"(x) : "0"(-x) : "st(7)", "st(6)");
+    return x;
+}
+
+/* How much of the colour the fog leaves at a depth, 0 to 255. The chip fogs
+ * by what the vertices say, so this is right at those only. */
+static DWORD table_fog(float z)
+{
+    const DWORD *rs = owner->rs;
+    union { DWORD d; float f; } start = { rs[D3DRENDERSTATE_FOGTABLESTART] }, end = { rs[D3DRENDERSTATE_FOGTABLEEND] },
+                                density = { rs[D3DRENDERSTATE_FOGTABLEDENSITY] };
+    float f;
+
+    if (rs[D3DRENDERSTATE_FOGTABLEMODE] == D3DFOG_LINEAR)
+        f = end.f != start.f ? (end.f - z) / (end.f - start.f) : z < end.f;
+    else {
+        f = density.f * z;
+        f = e_to_minus(rs[D3DRENDERSTATE_FOGTABLEMODE] == D3DFOG_EXP2 ? f * f : f);
+    }
+    return f <= 0 ? 0 : f >= 1 ? 255 : (DWORD)(int)(f * 255);
+}
+
 /* what the chip cannot do: colours above 1, a sum with the texture, fog
- * together with blending */
+ * together with blending or by the depth */
 static DWORD colours(const BYTE *v, DWORD *specular)
 {
     DWORD d = vs.white ? 0xFFFFFFFF : *(const DWORD *)(v + vs.ocolor);
     DWORD s = vs.ospecular ? *(const DWORD *)(v + vs.ospecular) : A_BITS;
-    DWORD f = s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
+    DWORD f = vs.table_fog ? table_fog(((const TLV *)v)->z) : s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
 
     c = ((d ^ vs.xor) & vs.and) | vs.or;
     if (vs.twice)
         c = (c & A_BITS) | add_rgb(c, c);
-    if (vs.add)
-        sum = add_rgb(sum, ((d ^ vs.add_xor) & vs.add_and) | vs.add_or);
+    if (vs.add) {
+        DWORD more = ((d ^ vs.add_xor) & vs.add_and) | vs.add_or;
+        if (vs.mix) {
+            DWORD weight = (d >> 24 & vs.weight_and) ^ vs.weight_xor;
+            more = mul_rgb(more, 255 - weight);
+            c = (c & A_BITS) | weight * 0x10101;
+        }
+        sum = add_rgb(sum, more);
+    }
     if (vs.fogged) {
         c = (c & A_BITS) | mul_rgb(c, f);
         if (sum)
@@ -1711,7 +1802,7 @@ static DWORD colours(const BYTE *v, DWORD *specular)
         if (vs.fog & RGB_BITS)
             sum = add_rgb(sum, mul_rgb(vs.fog, 255 - f));
     }
-    *specular = sum | (s & A_BITS);
+    *specular = sum | f << 24;
     return c;
 }
 
@@ -2404,6 +2495,9 @@ static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
     case D3DRENDERSTATE_TEXTUREADDRESSV:
         t[D3DTSS_ADDRESSV] = v;
         break;
+    case D3DRENDERSTATE_MIPMAPLODBIAS:
+        t[D3DTSS_MIPMAPLODBIAS] = v;
+        break;
     case D3DRENDERSTATE_TEXTUREMAG:
         t[D3DTSS_MAGFILTER] = v == D3DFILTER_LINEAR ? D3DTFG_LINEAR : D3DTFG_POINT;
         break;
@@ -2438,7 +2532,8 @@ static BOOL is_old_state(DWORD s)
 {
     return s == D3DRENDERSTATE_TEXTUREADDRESS || s == D3DRENDERSTATE_TEXTUREADDRESSU ||
            s == D3DRENDERSTATE_TEXTUREADDRESSV || s == D3DRENDERSTATE_TEXTUREMAG ||
-           s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND;
+           s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND ||
+           s == D3DRENDERSTATE_MIPMAPLODBIAS;
 }
 
 static void new_colours(int n, DWORD first, DWORD count, const BYTE *rgbx)
@@ -2833,14 +2928,15 @@ static BOOL exact_alpha(const PLANS *p)
         return s->second == D3DTOP_MODULATE && second == D3DTOP_MODULATE && t->alpha;
     if (second == D3DTOP_DISABLE || k == VERTEX || !t->alpha)
         return TRUE;
-    return second == D3DTOP_ADD ? k == TEXEL : !t2->alpha;
+    return second == D3DTOP_ADD ? k == TEXEL : !t2->alpha && second != D3DTOP_BLENDFACTORALPHA;
 }
 
 static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATEDATA d)
 {
     CONTEXT3D *c = find_context(d->dwhContext);
     const DWORD ops = 1u << D3DTOP_DISABLE | 1u << D3DTOP_SELECTARG1 | 1u << D3DTOP_SELECTARG2 | 1u << D3DTOP_MODULATE |
-                      1u << D3DTOP_MODULATE2X | 1u << D3DTOP_ADD | 1u << D3DTOP_BLENDTEXTUREALPHA;
+                      1u << D3DTOP_MODULATE2X | 1u << D3DTOP_ADD | 1u << D3DTOP_ADDSMOOTH |
+                      1u << D3DTOP_BLENDTEXTUREALPHA | 1u << D3DTOP_BLENDFACTORALPHA | 1u << D3DTOP_BLENDDIFFUSEALPHA;
     DWORD had = fvf;
     PLANS p;
 
@@ -2879,11 +2975,12 @@ static void prim_caps(D3DPRIMCAPS *p)
 {
     p->dwSize = sizeof *p;
     p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
-    p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX;
+    p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX |
+                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_MIPMAPLODBIAS;
     p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
     p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
                         D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
-                        D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
+                        D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
     p->dwDestBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
                          D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
                          D3DPBLENDCAPS_INVDESTALPHA;
@@ -2953,7 +3050,8 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
          * that lie outside the viewport altogether (3DMark2000, Game 2: 15.4 frames a second, not 17.4). */
         c.dwFVFCaps = 2;
         c.dwTextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
-                            D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_BLENDTEXTUREALPHA;
+                            D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_ADDSMOOTH |
+                            D3DTEXOPCAPS_BLENDTEXTUREALPHA | D3DTEXOPCAPS_BLENDFACTORALPHA | D3DTEXOPCAPS_BLENDDIFFUSEALPHA;
         c.wMaxTextureBlendStages = c.wMaxSimultaneousTextures = 2;
         answer(d, &c, sizeof c);
     } else if (is(&d->guidInfo, &GUID_ZPixelFormats)) {
@@ -2987,7 +3085,7 @@ void d3d_init(M1CB32 *cb)
         s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
         s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
         s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0) | (f->chip == CI8 ? DDPF_PALETTEINDEXED8 : 0);
+        s->ddpfPixelFormat.dwFlags = (f->chip == Y8 ? DDPF_LUMINANCE : DDPF_RGB) | (f->a ? DDPF_ALPHAPIXELS : 0) | (f->chip == CI8 ? DDPF_PALETTEINDEXED8 : 0);
         s->ddpfPixelFormat.dwRGBBitCount = f->bits;
         s->ddpfPixelFormat.dwRBitMask = f->r;
         s->ddpfPixelFormat.dwGBitMask = f->g;
@@ -2999,8 +3097,7 @@ void d3d_init(M1CB32 *cb)
     global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
                             D3DDD_DEVICEZBUFFERBITDEPTH;
     global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
-    /* DDRAW of Windows 98 SE hands these on as they are, and 3DMark 99 computes
-     * more when they are 0 */
+    /* DDRAW of Windows 98 SE hands these on to the program as they are */
     global.hwCaps.dtcTransformCaps.dwSize = sizeof(D3DTRANSFORMCAPS);
     global.hwCaps.dlcLightingCaps.dwSize = sizeof(D3DLIGHTINGCAPS);
     global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |

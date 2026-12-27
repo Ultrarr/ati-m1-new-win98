@@ -32,7 +32,7 @@ static IDirect3D7 *d3d;
 static int verbose;
 
 /* one of the two devices, with its own surfaces */
-enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TP8, TP8MIPS, TP8OTHER, TP8KEYED, NTEX };
+enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TP8, TP8MIPS, TP8OTHER, TP8KEYED, TL8, NTEX };
 static struct dev {
     IDirect3DDevice7 *d;
     IDirectDrawSurface7 *rt, *zb, *tex[NTEX];
@@ -67,6 +67,7 @@ static const DDPIXELFORMAT formats[] = {
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, { 16 }, { 0x0F00 }, { 0x00F0 }, { 0x000F }, { 0xF000 } },
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, { 32 }, { 0xFF0000 }, { 0xFF00 }, { 0xFF }, { 0xFF000000 } },
     { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_PALETTEINDEXED8, 0, { 8 }, { 0 }, { 0 }, { 0 }, { 0 } },
+    { sizeof(DDPIXELFORMAT), DDPF_LUMINANCE, 0, { 8 }, { 0xFF }, { 0 }, { 0 }, { 0 } },
 };
 static const DDPIXELFORMAT depth = { sizeof(DDPIXELFORMAT), DDPF_ZBUFFER, 0, { 16 }, { 0 }, { 0xFFFF }, { 0 }, { 0 } };
 
@@ -155,7 +156,7 @@ static int fill_up(IDirectDrawSurface7 **s, int most)
 
 static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurface7 **out)
 {
-    const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : kind >= TP8 ? 4 : T565];
+    const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : kind == TL8 ? 5 : kind >= TP8 ? 4 : T565];
     IDirectDrawSurface7 *s, *next;
     DWORD size = kind == TSMALL ? 2 : 64;
     static IDirectDrawSurface7 *room[128];
@@ -214,10 +215,12 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         DDCOLORKEY k = { 0x47, 0x47 };
         TRY(IDirectDrawSurface7_SetColorKey(*out, DDCKEY_SRCBLT, &k));
     }
-    if (kind >= TP8)
+    if (kind >= TP8 && kind != TL8)
         TRY(new_palette(*out, kind - TP8));
     return S_OK;
 }
+
+static int no_l8;               /* DirectDraw makes no textures of brightness */
 
 static HRESULT open_dev(struct dev *v, const GUID *id, DWORD memory)
 {
@@ -225,9 +228,14 @@ static HRESULT open_dev(struct dev *v, const GUID *id, DWORD memory)
     TRY(surface(DDSCAPS_ZBUFFER | memory, 0, W, H, &depth, 1, &v->zb));
     TRY(IDirectDrawSurface7_AddAttachedSurface(v->rt, v->zb));
     TRY(IDirect3D7_CreateDevice(d3d, id, v->rt, &v->d));
-    for (int i = 0; i < NTEX; i++)
-        TRY(make_texture(i, memory == DDSCAPS_SYSTEMMEMORY ? memory : 0,
-                         memory == DDSCAPS_SYSTEMMEMORY ? 0 : DDSCAPS2_TEXTUREMANAGE, &v->tex[i]));
+    for (int i = 0; i < NTEX; i++) {
+        HRESULT hr = make_texture(i, memory == DDSCAPS_SYSTEMMEMORY ? memory : 0,
+                                  memory == DDSCAPS_SYSTEMMEMORY ? 0 : DDSCAPS2_TEXTUREMANAGE, &v->tex[i]);
+        if (i == TL8 && hr == DDERR_INVALIDPIXELFORMAT)
+            no_l8 = 1;                  /* the DirectDraw of win98rw */
+        else
+            TRY(hr);
+    }
     D3DVIEWPORT7 vp = { 0, 0, W, H, 0, 1 };
     return IDirect3DDevice7_SetViewport(v->d, &vp);
 }
@@ -606,6 +614,64 @@ static void s_p8_two(void) { lit(TP8, TP8OTHER); }
 static void s_p8_second(void) { lit(T565, TP8); }
 static void s_p8_mips_light(void) { tex(1, TLIGHT); op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2); mips(TP8MIPS); }
 
+static void s_l8(void) { tex(0, TL8); shaded(); }
+static void s_l8_linear(void) { ts(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR); s_l8(); }
+static void s_l8_light(void) { lit(T565, TL8); }        /* 16 and 8 bits a texel */
+static void s_l8_two(void) { lit(TP8, TL8); }
+static void bias(float f)
+{
+    union { float f; DWORD d; } u = { f };
+    ts(0, D3DTSS_MIPMAPLODBIAS, u.d);
+    mips(TMIPS);
+}
+static void s_bias_sharp(void) { bias(-.5f); }
+static void s_bias_soft(void) { bias(.25f); }
+static void s_blend_saturate(void) { blend(D3DBLEND_SRCALPHASAT, D3DBLEND_ONE); shaded(); }
+static void factor_alpha(DWORD a) { rs(D3DRENDERSTATE_TEXTUREFACTOR, a << 24 | 0x2060A0); }
+static void s_factor_alpha(void) { tex(0, T565); factor_alpha(0x60); op(0, D3DTOP_BLENDFACTORALPHA, D3DTOP_SELECTARG2); shaded(); }
+static void s_factor_alpha_back(void)   /* the texture has the rest */
+{
+    ts(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    ts(0, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+    s_factor_alpha();
+}
+static void s_two_factor_alpha(void)
+{
+    tex(0, T565); tex(1, TLIGHT);
+    factor_alpha(0x60);
+    op(0, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1);
+    op(1, D3DTOP_BLENDFACTORALPHA, D3DTOP_SELECTARG2);
+    plain();
+}
+/* Where both the colour and its alpha change, the driver is right at the
+ * vertices only. */
+static void s_diffuse_alpha(void)
+{
+    tex(0, T565);
+    op(0, D3DTOP_BLENDDIFFUSEALPHA, D3DTOP_SELECTARG2);
+    quad(0, 0, W, H, .5f, 0xFF20C0FF, 0x4020C0FF, NONE, NONE);
+}
+static void s_add_smooth(void) { tex(0, T565); op(0, D3DTOP_ADDSMOOTH, D3DTOP_SELECTARG1); shaded(); }
+static void s_add_smooth_factor(void) { tex(0, T565); factor_alpha(0); ts(0, D3DTSS_COLORARG2, D3DTA_TFACTOR); op(0, D3DTOP_ADDSMOOTH, D3DTOP_SELECTARG1); shaded(); }
+/* The driver fogs by the depth of the vertices, as the software device of
+ * win98rw does; pixel by pixel it would only be the same where the depth
+ * does not change. */
+static void deep_fog(DWORD mode, float start, float end, float density)
+{
+    union { float f; DWORD d; } a = { start }, b = { end }, k = { density };
+    fog();
+    rs(D3DRENDERSTATE_FOGTABLEMODE, mode);
+    rs(D3DRENDERSTATE_FOGTABLESTART, a.d);
+    rs(D3DRENDERSTATE_FOGTABLEEND, b.d);
+    rs(D3DRENDERSTATE_FOGTABLEDENSITY, k.d);
+    for (int i = 0; i < 8; i++)
+        quad((float)i * 32, 0, 32, H, i / 8.0f, 0xFFFF4020, 0xFF20C0FF, NONE, NONE);
+}
+static void s_table_linear(void) { deep_fog(D3DFOG_LINEAR, .2f, .8f, 1); }
+static void s_table_exp(void) { tex(0, T565); deep_fog(D3DFOG_EXP, 0, 1, 2); }
+static void s_table_exp2(void) { deep_fog(D3DFOG_EXP2, 0, 1, 2); }
+static void s_table_blend(void) { alpha_blend(); deep_fog(D3DFOG_LINEAR, 0, 1, 1); }
+
 static const struct { const char *name; void (*draw)(void); int off; } scenes[] = {
 #define S(f, off) { #f, f, off }
     S(s_shaded, 10), S(s_565, 16), S(s_1555, 18), S(s_4444, 22), S(s_8888, 18), S(s_replace, 22), S(s_replace_da, 18),
@@ -624,6 +690,10 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_two_mips, 34), S(s_two_mips_new, 34),
     S(s_p8, 16), S(s_p8_linear, 18), S(s_p8_keyed, 16), S(s_p8_palettes, 16), S(s_p8_new_colours, 16), S(s_p8_mips, 16),
     S(s_p8_light, 34), S(s_p8_two, 34), S(s_p8_second, 34), S(s_p8_mips_light, 34),
+    S(s_l8, 16), S(s_l8_linear, 18), S(s_l8_light, 34), S(s_l8_two, 34), S(s_bias_sharp, 16), S(s_bias_soft, 16),
+    S(s_blend_saturate, 18), S(s_factor_alpha, 18), S(s_factor_alpha_back, 18), S(s_two_factor_alpha, 26), S(s_diffuse_alpha, 26),
+    S(s_add_smooth, 18), S(s_add_smooth_factor, 18), S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18),
+    S(s_table_blend, 24),
 };
 
 static void defaults(void)
@@ -632,7 +702,7 @@ static void defaults(void)
         { D3DRENDERSTATE_LIGHTING, FALSE }, { D3DRENDERSTATE_CULLMODE, D3DCULL_NONE }, { D3DRENDERSTATE_ZENABLE, TRUE },
         { D3DRENDERSTATE_ZWRITEENABLE, TRUE }, { D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL },
         { D3DRENDERSTATE_ALPHABLENDENABLE, FALSE }, { D3DRENDERSTATE_ALPHATESTENABLE, FALSE },
-        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
+        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
         { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
         { D3DRENDERSTATE_FILLMODE, D3DFILL_SOLID }, { D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE },
     };
@@ -644,7 +714,7 @@ static void defaults(void)
         ts(n, D3DTSS_COLORARG1, D3DTA_TEXTURE); ts(n, D3DTSS_COLORARG2, D3DTA_CURRENT);
         ts(n, D3DTSS_ALPHAARG1, D3DTA_TEXTURE); ts(n, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
         ts(n, D3DTSS_ADDRESS, D3DTADDRESS_WRAP); ts(n, D3DTSS_TEXCOORDINDEX, 0);
-        ts(n, D3DTSS_MAGFILTER, D3DTFG_POINT); ts(n, D3DTSS_MINFILTER, D3DTFN_POINT); ts(n, D3DTSS_MIPFILTER, D3DTFP_NONE);
+        ts(n, D3DTSS_MAGFILTER, D3DTFG_POINT); ts(n, D3DTSS_MINFILTER, D3DTFN_POINT); ts(n, D3DTSS_MIPFILTER, D3DTFP_NONE); ts(n, D3DTSS_MIPMAPLODBIAS, 0);
     }
 }
 
@@ -719,12 +789,17 @@ static int validate(void)
 
 static HRESULT run(void)
 {
-    int failed = 0;
+    int failed = 0, skipped = 0;
     TRY(open_dev(&hw, &IID_IDirect3DHALDevice, DDSCAPS_VIDEOMEMORY));
     TRY(open_dev(&sw, &IID_IDirect3DRGBDevice, DDSCAPS_SYSTEMMEMORY));
     failed += validate();
     for (int s = 0; s < (int)(sizeof scenes / sizeof *scenes); s++) {
         int bad = 0, most = 0, shown = 0, limit = scenes[s].draw == s_perspective ? W * H / 20 : W * H / 50;
+        if (no_l8 && scenes[s].name[2] == 'l' && scenes[s].name[3] == '8') {
+            say("D3DTEST: skipped %s: no such textures", scenes[s].name + 2);
+            skipped++;
+            continue;
+        }
         TRY(render(&hw, s, picture[0]));
         TRY(render(&sw, s, picture[1]));
         for (int y = 0; y < H; y++)
@@ -740,7 +815,8 @@ static HRESULT run(void)
         failed += bad > limit;
         say("D3DTEST: %s %s: %d pixels off, by up to %d", bad > limit ? "FAIL" : "ok", scenes[s].name + 2, bad, most);
     }
-    say("D3DTEST: %s, %d of %d tests failed", failed ? "FAIL" : "PASS", failed, (int)(sizeof scenes / sizeof *scenes) + 1);
+    say("D3DTEST: %s, %d of %d tests failed, %d skipped", failed ? "FAIL" : "PASS", failed,
+        (int)(sizeof scenes / sizeof *scenes) + 1, skipped);
     return S_OK;
 }
 
