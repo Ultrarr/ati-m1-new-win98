@@ -263,7 +263,8 @@ AGP. Физическая память берётся по мере надобн
 - Чего чип не может, не рисуется: список в [CHIP.md](CHIP.md#opengl).
 
 Проверка: `GLTEST /B 16` и `/B 32`, 806 проверок по точкам. Скорость: `GLBENCH` и Unreal Gold, цифры в
-[BENCH.md](BENCH.md#opengl). На Windows 98 SE ещё не запускался.
+[BENCH.md](BENCH.md#opengl). На настоящей Windows 98 SE в 86Box
+`GLTEST` тоже проходит в 16 и 32 бита.
 
 ## Чего нет
 
