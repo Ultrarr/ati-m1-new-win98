@@ -950,6 +950,8 @@ static void whole_polygon(const int *v, int n, int colour_from)
 }
 
 #define DEEP_MAX 16
+typedef LONG __attribute__((may_alias)) RAW;       /* positive floats are in the order of their bits */
+#define AS_INT(f) (*(const RAW *)&(f))
 static void deep_polygon(const WORD *v, int n);
 
 /* a, b, c: the piece's vertices; the first gives the colour of flat ones.
@@ -965,7 +967,7 @@ static void slow_triangle(int a, int b, int c, int edges)
     if (!(pipe & P_FACES)) {
         if (!(code & C_CUT)) {
             WORD v[3] = { (WORD)(cur_base + a), (WORD)(cur_base + b), (WORD)(cur_base + c) };
-            if (chip.mip_w && !divided)
+            if (!divided)
                 deep_polygon(v, 3);     /* it takes room only behind these */
             else
                 put_triangle(v[0], v[1], v[2]);
@@ -1025,7 +1027,7 @@ static void slow_triangle(int a, int b, int c, int edges)
         for (int i = 0; i < n; i++)
             hv(first + i)->z += m * offset_factor;
     }
-    if (chip.mip_w && !divided && n <= DEEP_MAX) {
+    if (!divided && n <= DEEP_MAX) {
         WORD v[DEEP_MAX];
         for (int i = 0; i < n; i++)
             v[i] = (WORD)(first + i);
@@ -1034,6 +1036,38 @@ static void slow_triangle(int a, int b, int c, int edges)
     }
     for (int i = 1; i + 1 < n; i++)
         put_triangle(first, first + i, first + i + 1);
+}
+
+#define X(i) (x ? (int)x[i] : (i))
+/* a whole one with corners that have to go: cheaper than its triangles. The
+ * first corner gives the colour of flat ones. */
+static void slow_polygon(const WORD *x, int n)
+{
+    CORNER *p = room[0], *o = room[1];
+    WORD v[24];
+    int code = 0, all = ~0, first;
+    for (int i = 0; i < n; i++) {
+        code |= codes[X(i)];
+        all &= codes[X(i)];
+    }
+    if (all & C_REJECT)
+        return;
+    for (int i = 0; i < n; i++)
+        corner_of(&p[i], X(i), FALSE, X(gc->s.light.shade == GL_FLAT ? 0 : i));
+    n = cut(&p, &o, n, (DWORD)code);
+    if (n < 3)
+        return;
+    room_for(n);
+    first = cur_top;
+    for (int i = 0; i < n; i++) {
+        emit_corner(&p[i]);
+        v[i] = (WORD)(first + i);
+    }
+    if (!divided && n <= DEEP_MAX)
+        deep_polygon(v, n);
+    else
+        for (int i = 1; i + 1 < n; i++)
+            put_triangle(first, first + i, first + i + 1);
 }
 
 static void slow_line(int a, int b)
@@ -1102,7 +1136,6 @@ static void one_point(int i)
 /* --------------------------------------------------------- primitives */
 
 /* x: numbers of vertices of the piece, or NULL: 0, 1, 2.. */
-#define X(i) (x ? (int)x[i] : (i))
 
 /* glEdgeFlag of the vertices, where the program gives it */
 static const BYTE *flags;
@@ -1187,6 +1220,10 @@ static void slow_primitive(GLenum mode, const WORD *x, int n)
         }
         break;
     case GL_POLYGON:
+        if (n > 2 && n <= 12 && !(pipe & (P_FACES | P_PLANES))) {
+            slow_polygon(x, n);
+            break;
+        }
         for (i = 1; i + 1 < n; i++)
             slow_triangle(X(0), X(i), X(i + 1), (i == 1 ? EDGE(0) : 0) | EDGE(i) << 1 | (i + 2 == n ? EDGE(i + 1) << 2 : 0));
         break;
@@ -1197,10 +1234,17 @@ static void slow_primitive(GLenum mode, const WORD *x, int n)
  * the texture were not in perspective, and scales it by the depth: where a
  * triangle is near, its level is too small a picture by log2 of far / near.
  * A floor would be a blur. So polygons that reach far are cut where the
- * depth is a power of the square root of two, the same places for
- * neighbours, and each piece is off by half a level at most; far away, where
- * little is left to see, by one. */
-#define DEEP 1.5f                       /* far / near of those that need it */
+ * depth is a power of the square root of two.
+ *
+ * Where depends on nothing but the two ends of each side. A program that
+ * draws the same polygon again, with a light map or whatever else, gets the
+ * same depths for the chip's comparison, and neighbours have the same
+ * corners on the side they share, so that no pixel is left out between
+ * them. A side that is not cut stays whole in both. */
+#define DEEP 1.5f                       /* far / near of the sides that are cut */
+#define DEEP_BITS 0x400000              /* as numbers, such floats are at least so far apart */
+#define EACH_HALF 64.0f                 /* pixels from a cut to where the side would end in the infinite */
+#define EACH_ONE 32.0f                  /* the same: whole powers of two alone, and below it nothing */
 
 /* a vertex on the way from a to b: t of it in space, kb on the screen */
 static WORD mixed(WORD from, WORD to, float t, float kb)
@@ -1233,14 +1277,43 @@ static WORD mixed(WORD from, WORD to, float t, float kb)
     return (WORD)i;
 }
 
-/* always from the near one, so that neighbours get the same */
-static WORD at_depth(WORD near_, WORD far_, float w, float rhw)
+/* the cuts of a side to o, from the near end to the far one; their number */
+#define SIDE_MAX 48
+static int cut_side(WORD near_, WORD far_, WORD *o)
 {
-    float a = hv(near_)->rhw, b = hv(far_)->rhw, kb = (a - rhw) / (a - b);
-    return mixed(near_, far_, kb * b * w, kb);
+    const HV *a = hv(near_), *b = hv(far_);
+    float ra = a->rhw, rb = b->rhw, dx = b->x - a->x, dy = b->y - a->y, inv, reach, w, r;
+    union { float f; DWORD d; } u;
+    int n = 0;
+
+    if (ra <= rb * DEEP || rb <= 0)
+        return 0;
+    inv = 1 / (ra - rb);
+    reach = fabs1(dx) > fabs1(dy) ? fabs1(dx) : fabs1(dy);
+    reach *= inv;
+    if (ra * reach < EACH_ONE)
+        return 0;
+    u.f = ra;
+    u.d = (u.d & 0x7F800000) + 0x800000;        /* the power of two before the near end */
+    w = 1 / u.f;
+    for (BOOL half = FALSE; n < SIDE_MAX - 1; half = !half) {
+        r = half ? u.f * 0.70710678f : u.f;
+        if (r < rb * 1.2f || r * reach < EACH_ONE)
+            break;
+        if (r <= ra * 0.85f && (!half || r * reach >= EACH_HALF))
+            o[n++] = mixed(near_, far_, (ra - r) * inv * rb * (half ? w * 1.41421356f : w), (ra - r) * inv);
+        if (half) {
+            u.f *= 0.5f;
+            w *= 2;
+        }
+    }
+    return n;
 }
 
-/* what is beyond the viewport would count as well */
+/* What is beyond the viewport would count as well for the chip's step. The
+ * neighbour at a side that is not deep may be drawn whole: what rounding
+ * leaves open between it and the shorter one is closed with a triangle that
+ * is next to nothing. */
 static int trim(WORD *v, int n)
 {
     float side[4];
@@ -1258,13 +1331,19 @@ static int trim(WORD *v, int n)
         }
         if (!out)
             continue;
+        if (out == n)
+            return 0;
         for (int i = 0; i < n; i++) {
             int j = i + 1 < n ? i + 1 : 0;
             if (d[i] >= 0)
                 o[m++] = v[i];
             if ((d[i] >= 0) != (d[j] >= 0)) {
-                float kb = d[i] / (d[i] - d[j]), a = hv(v[i])->rhw * (1 - kb), b = hv(v[j])->rhw * kb;
-                o[m++] = mixed(v[i], v[j], b / (a + b), kb);
+                /* from the near one, so that neighbours get the same */
+                int p = hv(v[i])->rhw >= hv(v[j])->rhw ? i : j, q = i + j - p;
+                float kb = d[p] / (d[p] - d[q]), a = hv(v[p])->rhw * (1 - kb), b = hv(v[q])->rhw * kb;
+                WORD t = o[m++] = mixed(v[p], v[q], b / (a + b), kb);
+                if (hv(v[p])->rhw <= hv(v[q])->rhw * DEEP)
+                    put_triangle(v[i], v[j], t);
             }
         }
         CopyMemory(v, o, sizeof *v * (DWORD)m);
@@ -1273,107 +1352,91 @@ static int trim(WORD *v, int n)
     return n < 3 ? 0 : n;
 }
 
-/* The texels that the chip will take for a pixel's step where the polygon,
- * a fan, is farthest; 0: it is not deep. *least is its smallest 1 / w. */
-static float deep_step(const WORD *v, int n, float *least, float *most)
-{
-    float all = 0;
-    *least = *most = hv(v[0])->rhw;
-    for (int i = 1; i < n; i++) {
-        float r = hv(v[i])->rhw;
-        if (r < *least) *least = r;
-        if (r > *most) *most = r;
-    }
-    if (*most <= *least * DEEP || *least <= 0)
-        return 0;
-    for (int i = 1; i + 1 < n; i++) {
-        const HV *a = hv(v[0]), *b = hv(v[i]), *c = hv(v[i + 1]);
-        float x1 = b->x - a->x, y1 = b->y - a->y, x2 = c->x - a->x, y2 = c->y - a->y, area = fabs1(x1 * y2 - x2 * y1);
-        float s1 = (b->s - a->s) * chip.mip_w, s2 = (c->s - a->s) * chip.mip_w;
-        float t1 = (b->t - a->t) * chip.mip_h, t2 = (c->t - a->t) * chip.mip_h;
-        float m = fabs1(s1 * y2 - s2 * y1), k = fabs1(s2 * x1 - s1 * x2);
-        if (k > m) m = k;
-        k = fabs1(t1 * y2 - t2 * y1);
-        if (k > m) m = k;
-        k = fabs1(t2 * x1 - t1 * x2);
-        if (k > m) m = k;
-        if (area > 16 && m > all * area)
-            all = m / area;
-    }
-    return all * *most / *least;
-}
-
-#define ENOUGH 1.8f                     /* up to such a step it is the first level, with the bias of environments() */
-
 /* corners in the order of a fan */
-static void deep_polygon(const WORD *v, int n)
+static void deep_polygon(const WORD *corners, int n)
 {
-    WORD two[2][DEEP_MAX + 8], *p = two[0], *rest = two[1];
-    float least, most, step = deep_step(v, n, &least, &most), w;
-    union { float f; DWORD d; } u;
+    const WORD *v = corners;
+    WORD seen[DEEP_MAX + 1];
+    /* the two ways from the nearest corner to the farthest */
+    WORD way[2][DEEP_MAX + 1 + 3 * SIDE_MAX];
+    WORD *o;
+    int len[2], first = 0, last = 0, cuts = 0, i, j;
+    LONG most = AS_INT(hv(v[0])->rhw), least = most;
 
-    if (step > ENOUGH && chip.flat)
-        for (int i = 1; i < n; i++)
+    for (i = 1; i < n; i++) {
+        LONG r = AS_INT(hv(v[i])->rhw);
+        if (r > most) most = r;
+        if (r < least) least = r;
+    }
+    if (most - least < DEEP_BITS)
+        goto whole;
+    if (chip.flat)
+        for (i = 1; i < n; i++)
             if (hv(v[i])->color != hv(v[0])->color || hv(v[i])->specular != hv(v[0])->specular)
-                step = 0;
-    if (step > ENOUGH)
-        room_for(60);
-    CopyMemory(p, v, sizeof *v * (DWORD)n);
-    if (step > ENOUGH) {
-        if (!(n = trim(p, n)))
-            return;
-        step = deep_step(p, n, &least, &most);
+                goto whole;
+    room_for(6 * SIDE_MAX + 16);
+    CopyMemory(seen, corners, sizeof *v * (DWORD)n);
+    if (!(n = trim(seen, n)))
+        return;
+    v = seen;
+    first = last = 0;
+    for (i = 1; i < n; i++) {
+        if (hv(v[i])->rhw > hv(v[first])->rhw) first = i;
+        if (hv(v[i])->rhw < hv(v[last])->rhw) last = i;
     }
-    if (step > ENOUGH) {
-        step *= least * 1.41421356f;
-        u.f = 1 / most;
-        u.d &= 0x7F800000;              /* the power of two before the nearest corner */
-        for (BOOL half = FALSE; w = half ? u.f * 1.41421356f : u.f, w * least < 0.9f && n >= 3 && n <= DEEP_MAX;
-             u.f = half ? u.f * 2 : u.f, half = !half) {
-            WORD piece[DEEP_MAX + 8], *swap;
-            int np = 0, nr = 0;
-            float r = 1 / w;
-            /* up to the next one the texture is not made smaller */
-            if (r > most * 0.9f || step * w <= ENOUGH || (half && step * w > 3 * ENOUGH))
-                continue;
-            for (int i = 0; i < n; i++) {
-                int j = i + 1 < n ? i + 1 : 0;
-                BOOL in = hv(p[i])->rhw >= r, next = hv(p[j])->rhw >= r;
-                if (in) piece[np++] = p[i]; else rest[nr++] = p[i];
-                if (in != next)
-                    piece[np++] = rest[nr++] = in ? at_depth(p[i], p[j], w, r) : at_depth(p[j], p[i], w, r);
+    for (int k = 0; k < 2; k++) {
+        int m = 0, deep = 0;
+        for (i = first; i != last; i = j) {
+            j = k ? (i ? i - 1 : n - 1) : (i + 1 < n ? i + 1 : 0);
+            way[k][m++] = v[i];
+            if (deep < 3) {             /* no more can be: 1.5 each */
+                int c = cut_side(v[i], v[j], way[k] + m);
+                m += c;
+                cuts += c;
+                deep += c > 0;
             }
-            for (int i = 1; i + 1 < np; i++)
-                put_triangle(piece[0], piece[i], piece[i + 1]);
-            swap = p;
-            p = rest;
-            rest = swap;
-            n = nr;
-            most = r;
-            if (cur_top + 8 > VB_SIZE)
-                break;
         }
+        way[k][m] = v[last];
+        len[k] = m;
     }
-    for (int i = 1; i + 1 < n; i++)
-        put_triangle(p[0], p[i], p[i + 1]);
+    if (!cuts)
+        goto whole;
+    o = chip_triangles(len[0] + len[1]);
+    for (i = j = 0; i < len[0] || j < len[1];) {
+        WORD a = way[0][i], b = way[1][j], c;
+        if (j == len[1] || (i < len[0] && hv(way[0][i + 1])->rhw >= hv(way[1][j + 1])->rhw)) {
+            i++;
+            c = way[0][i];
+        } else {
+            j++;
+            c = way[1][j];
+        }
+        if (a != b && b != c && a != c)
+            o[0] = a, o[1] = c, o[2] = b, o += 3;
+    }
+    chip.index = o;
+    return;
+whole:
+    for (i = 1; i + 1 < n; i++)
+        put_triangle(v[0], v[i], v[i + 1]);
 }
 
 /* TRUE: it is done */
 static BOOL deep_primitive(GLenum mode, const WORD *x, int nv, int n)
 {
-    const HV *h = hv(cur_base);
-    float least = h->rhw, most = least;
+    const BYTE *h = (const BYTE *)&hv(cur_base)->rhw;
+    LONG least = *(const RAW *)h, most = least;
     WORD v[DEEP_MAX];
     int size, step;
 
     if (divided)
         return FALSE;
-    for (int i = 1; i < nv; i++) {
-        float r = ((const HV *)((const BYTE *)h + i * chip.stride))->rhw;
+    for (int i = nv; --i > 0;) {
+        LONG r = *(const RAW *)(h += chip.stride);
         if (r < least) least = r;
         if (r > most) most = r;
     }
-    if (most <= least * DEEP)
+    if (most - least < DEEP_BITS)
         return FALSE;
 #define V(k, i) v[k] = (WORD)(cur_base + X(i))
     switch (mode) {
@@ -1520,7 +1583,7 @@ static void draw(GLenum mode, const BATCH *b, int nv, const WORD *x, int n)
     attributes(b, nv, cur_base);
     chip.nv = cur_top = cur_base + nv;
     if (LIKELY(!thin && !(c & C_CUT) && !(pipe & P_FACES) && gc->render == GL_RENDER)) {
-        if (!(chip.mip_w && deep_primitive(mode, x, nv, n)))
+        if (!deep_primitive(mode, x, nv, n))
             quick_primitive(mode, x, n, cur_base);
         if (!chip.nv)                   /* it went out in two halves */
             chip.nv = cur_top;

@@ -1430,13 +1430,110 @@ static void s_dark(void)
     ERR(0);
 }
 
+/* A long room from inside, first with a picture that has smaller levels,
+ * then once more with a light map: the second time has to meet every pixel of
+ * the first one, and no pixel is left out where walls meet. */
+static void room(BOOL two)
+{
+    static const signed char face[6][4] = { { 0, 1, 5, 4 }, { 2, 3, 7, 6 }, { 1, 3, 2, 0 }, { 4, 6, 7, 5 }, { 1, 5, 7, 3 }, { 0, 2, 6, 4 } };
+    for (int f = 0; f < 6; f++) {
+        glBegin(GL_POLYGON);
+        for (int i = 0; i < 4; i++) {
+            int k = face[f][i];
+            float s = (float)(i == 1 || i == 2), t = (float)(i > 1);
+            if (two) {
+                MultiTexCoord2f(GL_TEXTURE0_ARB, 16 * s, 16 * t);
+                MultiTexCoord2f(GL_TEXTURE1_ARB, s, t);
+            } else
+                glTexCoord2f(16 * s, 16 * t);
+            glVertex3f(k & 1 ? 3.3f : -2.7f, k & 2 ? 2.1f : -1.3f, k & 4 ? -61 : 1.7f);
+        }
+        glEnd();
+    }
+}
+static void s_passes(void)
+{
+    static BYTE p[W * H * 3];
+    static const BYTE light[3] = { 20, 90, 27 };
+    static const char *names[] = { "a second pass, GL_LEQUAL", "a second pass, GL_EQUAL", "two textures" };
+    GLuint base = one_colour(GL_RGB, 255, 255, 255, 255), map = one_colour(GL_RGB, light[0], light[1], light[2], 255);
+    static BYTE white[32 * 32 * 3];
+    memset(white, 255, sizeof white);
+    glBindTexture(GL_TEXTURE_2D, base);
+    for (int l = 0; l < 6; l++)
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGB, 32 >> l, 32 >> l, 0, GL_RGB, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+    glColor3f(1, 1, 1);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glFrustum(-0.5, 0.5, -0.5, 0.5, 0.5, 200);
+    glMatrixMode(GL_MODELVIEW);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glClearColor(1, 0, 1, 0);
+    for (int k = 0; k < (has("GL_ARB_multitexture") ? 3 : 2); k++)
+        for (int view = 0; view < 4; view++) {
+            int unlit = 0, holes = 0, sum[3] = { 0, 0, 0 };
+            glLoadIdentity();
+            glRotatef(view * 17 - 20.0f, 0, 1, 0);
+            glRotatef(view * 9 - 11.0f, 1, 0, 0);
+            glRotatef(view * 13.0f, 0, 0, 1);
+            glDepthMask(1);
+            glDepthFunc(GL_LEQUAL);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glBindTexture(GL_TEXTURE_2D, base);
+            if (k == 2) {
+                ActiveTexture(GL_TEXTURE1_ARB);
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D, map);
+                room(TRUE);
+                glDisable(GL_TEXTURE_2D);
+                ActiveTexture(GL_TEXTURE0_ARB);
+            } else {
+                room(FALSE);
+                glBindTexture(GL_TEXTURE_2D, map);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_ZERO, GL_SRC_COLOR);
+                glDepthMask(0);
+                glDepthFunc(k ? GL_EQUAL : GL_LEQUAL);
+                room(FALSE);
+                glDisable(GL_BLEND);
+            }
+            glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, p);
+            for (int i = 0; i < W * H * 3; i += 3) {
+                holes += p[i + 1] < 40;
+                unlit += p[i] > 60;
+                for (int c = 0; c < 3; c++)
+                    sum[c] += p[i + c];
+            }
+            is(holes, 0, "pixels between the walls");
+            is(unlit - holes, 0, names[k]);
+            for (int c = 0; c < 3; c++)
+                is(abs(sum[c] / (W * H) - light[c]) <= 5, 1, "a dark light map's own colour");
+        }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glDepthMask(1);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0, 0, 0, 0);
+    glDeleteTextures(1, &base);
+    glDeleteTextures(1, &map);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    ERR(0);
+}
+
 static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "clear", s_clear }, { "edges", s_edges }, { "shade", s_shade }, { "depth", s_depth }, { "cull", s_cull }, { "blend", s_blend },
     { "alpha", s_alpha }, { "environments", s_env }, { "texture", s_texture }, { "formats", s_formats }, { "multitexture", s_multi },
     { "perspective", s_perspective }, { "near plane", s_near }, { "light", s_light }, { "fog", s_fog }, { "clip planes", s_clip }, { "lines", s_lines },
     { "arrays", s_arrays }, { "lists", s_lists }, { "pixels", s_pixels }, { "states", s_state }, { "evaluators", s_eval },
     { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
-    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark } };
+    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes } };
 
 static void save(int n)
 {
