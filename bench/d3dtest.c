@@ -606,6 +606,60 @@ static void s_p8_two(void) { lit(TP8, TP8OTHER); }
 static void s_p8_second(void) { lit(T565, TP8); }
 static void s_p8_mips_light(void) { tex(1, TLIGHT); op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2); mips(TP8MIPS); }
 
+static void bias(float f)
+{
+    union { float f; DWORD d; } u = { f };
+    ts(0, D3DTSS_MIPMAPLODBIAS, u.d);
+    mips(TMIPS);
+}
+static void s_bias_sharp(void) { bias(-.5f); }
+static void s_bias_soft(void) { bias(.25f); }
+static void s_blend_saturate(void) { blend(D3DBLEND_SRCALPHASAT, D3DBLEND_ONE); shaded(); }
+static void factor_alpha(DWORD a) { rs(D3DRENDERSTATE_TEXTUREFACTOR, a << 24 | 0x2060A0); }
+static void s_factor_alpha(void) { tex(0, T565); factor_alpha(0x60); op(0, D3DTOP_BLENDFACTORALPHA, D3DTOP_SELECTARG2); shaded(); }
+static void s_factor_alpha_back(void)   /* the texture has the rest */
+{
+    ts(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    ts(0, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+    s_factor_alpha();
+}
+static void s_two_factor_alpha(void)
+{
+    tex(0, T565); tex(1, TLIGHT);
+    factor_alpha(0x60);
+    op(0, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1);
+    op(1, D3DTOP_BLENDFACTORALPHA, D3DTOP_SELECTARG2);
+    plain();
+}
+/* Where both the colour and its alpha change, the driver is right at the
+ * vertices only. */
+static void s_diffuse_alpha(void)
+{
+    tex(0, T565);
+    op(0, D3DTOP_BLENDDIFFUSEALPHA, D3DTOP_SELECTARG2);
+    quad(0, 0, W, H, .5f, 0xFF20C0FF, 0x4020C0FF, NONE, NONE);
+}
+static void s_add_smooth(void) { tex(0, T565); op(0, D3DTOP_ADDSMOOTH, D3DTOP_SELECTARG1); shaded(); }
+static void s_add_smooth_factor(void) { tex(0, T565); factor_alpha(0); ts(0, D3DTSS_COLORARG2, D3DTA_TFACTOR); op(0, D3DTOP_ADDSMOOTH, D3DTOP_SELECTARG1); shaded(); }
+/* The driver fogs by the depth of the vertices, as the software device of
+ * win98rw does; pixel by pixel it would only be the same where the depth
+ * does not change. */
+static void deep_fog(DWORD mode, float start, float end, float density)
+{
+    union { float f; DWORD d; } a = { start }, b = { end }, k = { density };
+    fog();
+    rs(D3DRENDERSTATE_FOGTABLEMODE, mode);
+    rs(D3DRENDERSTATE_FOGTABLESTART, a.d);
+    rs(D3DRENDERSTATE_FOGTABLEEND, b.d);
+    rs(D3DRENDERSTATE_FOGTABLEDENSITY, k.d);
+    for (int i = 0; i < 8; i++)
+        quad((float)i * 32, 0, 32, H, i / 8.0f, 0xFFFF4020, 0xFF20C0FF, NONE, NONE);
+}
+static void s_table_linear(void) { deep_fog(D3DFOG_LINEAR, .2f, .8f, 1); }
+static void s_table_exp(void) { tex(0, T565); deep_fog(D3DFOG_EXP, 0, 1, 2); }
+static void s_table_exp2(void) { deep_fog(D3DFOG_EXP2, 0, 1, 2); }
+static void s_table_blend(void) { alpha_blend(); deep_fog(D3DFOG_LINEAR, 0, 1, 1); }
+
 static const struct { const char *name; void (*draw)(void); int off; } scenes[] = {
 #define S(f, off) { #f, f, off }
     S(s_shaded, 10), S(s_565, 16), S(s_1555, 18), S(s_4444, 22), S(s_8888, 18), S(s_replace, 22), S(s_replace_da, 18),
@@ -624,6 +678,10 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_two_mips, 34), S(s_two_mips_new, 34),
     S(s_p8, 16), S(s_p8_linear, 18), S(s_p8_keyed, 16), S(s_p8_palettes, 16), S(s_p8_new_colours, 16), S(s_p8_mips, 16),
     S(s_p8_light, 34), S(s_p8_two, 34), S(s_p8_second, 34), S(s_p8_mips_light, 34),
+    S(s_bias_sharp, 16), S(s_bias_soft, 16),
+    S(s_blend_saturate, 18), S(s_factor_alpha, 18), S(s_factor_alpha_back, 18), S(s_two_factor_alpha, 26), S(s_diffuse_alpha, 26),
+    S(s_add_smooth, 18), S(s_add_smooth_factor, 18), S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18),
+    S(s_table_blend, 24),
 };
 
 static void defaults(void)
@@ -632,7 +690,7 @@ static void defaults(void)
         { D3DRENDERSTATE_LIGHTING, FALSE }, { D3DRENDERSTATE_CULLMODE, D3DCULL_NONE }, { D3DRENDERSTATE_ZENABLE, TRUE },
         { D3DRENDERSTATE_ZWRITEENABLE, TRUE }, { D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL },
         { D3DRENDERSTATE_ALPHABLENDENABLE, FALSE }, { D3DRENDERSTATE_ALPHATESTENABLE, FALSE },
-        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
+        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
         { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
         { D3DRENDERSTATE_FILLMODE, D3DFILL_SOLID }, { D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE },
     };
@@ -644,7 +702,7 @@ static void defaults(void)
         ts(n, D3DTSS_COLORARG1, D3DTA_TEXTURE); ts(n, D3DTSS_COLORARG2, D3DTA_CURRENT);
         ts(n, D3DTSS_ALPHAARG1, D3DTA_TEXTURE); ts(n, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
         ts(n, D3DTSS_ADDRESS, D3DTADDRESS_WRAP); ts(n, D3DTSS_TEXCOORDINDEX, 0);
-        ts(n, D3DTSS_MAGFILTER, D3DTFG_POINT); ts(n, D3DTSS_MINFILTER, D3DTFN_POINT); ts(n, D3DTSS_MIPFILTER, D3DTFP_NONE);
+        ts(n, D3DTSS_MAGFILTER, D3DTFG_POINT); ts(n, D3DTSS_MINFILTER, D3DTFN_POINT); ts(n, D3DTSS_MIPFILTER, D3DTFP_NONE); ts(n, D3DTSS_MIPMAPLODBIAS, 0);
     }
 }
 
