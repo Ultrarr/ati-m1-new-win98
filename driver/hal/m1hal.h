@@ -23,6 +23,7 @@ extern int bm;                  /* by bus master, not straight to the registers 
 extern int room;                /* direct: free entries of the chip's FIFO, at least */
 extern DWORD *out, *out_end;    /* bus master: the page being filled */
 void make_room(int n);
+#define PAGE_ROOM 512           /* need(): a page of its own */
 void submit(void);              /* at the end of each call: the chip may have it */
 BOOL has_room(void);
 BOOL engine_busy(void);
@@ -61,6 +62,7 @@ BOOL still_shown(DWORD lin);
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
 BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key,
              DWORD code);
+BOOL upload(DWORD lin, DWORD pitch, DWORD bytes, int x, int y, int w, int h, const BYTE *from, LONG from_pitch);
 
 /* the overlay's numbers for formats in YUV */
 #define PLANAR      10          /* Y, then U and V of half the size */

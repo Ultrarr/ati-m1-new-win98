@@ -2500,7 +2500,6 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
     sl = s->lcl;
     while (sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
         sl = next_level(sl);
-    engine_wait();                      /* it may still draw with the old texels */
     for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
         LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
         DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
@@ -2517,12 +2516,16 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
             texels_change(dg->fpVidMem);
             to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
             from = (const BYTE *)sg->fpVidMem + r.top * sg->lPitch + r.left * (int)bytes;
+            if (upload(dg->fpVidMem, (DWORD)dg->lPitch, bytes, x, y, w, h, from, sg->lPitch))
+                goto next;
+            engine_wait();              /* it may still draw with the old texels */
             if (dg->lPitch == sg->lPitch && w * (int)bytes == dg->lPitch)
                 memcpy(to, from, (DWORD)(h * dg->lPitch));
             else
                 for (; h; h--, to += dg->lPitch, from += sg->lPitch)
                     memcpy(to, from, (DWORD)w * bytes);
         }
+    next:
         x >>= 1;
         y >>= 1;
         r.left >>= 1;

@@ -313,6 +313,92 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
     return TRUE;
 }
 
+/* The CPU's pixels as packets: the chip writes them when it comes to them,
+ * after the triangles that still need the old ones, and nobody waits for it.
+ * (Straight to the video memory each write goes over the bus by itself, and
+ * the engine must have finished first.) A row goes in whole dwords, and a
+ * copy with all its pixels into one page: between pages the chip may stand
+ * still, and starting it ends a copy that waits for pixels.
+ * FALSE: nothing is done, the CPU has to copy. The caller has called
+ * engine_take(); the triangles' registers are lost. */
+#define MOST_WIDE 448                   /* dwords of a row in one copy */
+BOOL upload(DWORD lin, DWORD pitch, DWORD bytes, int x, int y, int w, int h, const BYTE *from, LONG from_pitch)
+{
+    const DWORD row = (DWORD)w * bytes, wide = place(lin, pitch, bytes), per = 4 / bytes;
+    BOOL single = !wide || row & 3;
+
+    if (!bm || lin - m1->fb_lin >= m1->vram)
+        return FALSE;
+    if (single) {
+        /* the small levels: their rows one by one, or all of them as one */
+        if (lin & 7 || pitch & 7 || row > MOST_WIDE * 4)
+            return FALSE;
+        if (!x && pitch == row && from_pitch == (LONG)pitch && row * (DWORD)h <= MOST_WIDE * 4) {
+            lin += (DWORD)y * pitch;
+            y = 0;
+            w *= h;
+            h = 1;
+        }
+    }
+    if (in_3d)
+        leave_3d();
+    need(5);
+    put(R_DP_PIX_WIDTH, pix_width(bytes));
+    put(R_DP_MIX, 7 << 16 | 3);
+    put(R_DP_SRC, 2 << 8);                          /* the host's data */
+    put(R_CLR_CMP_CNTL, 0);
+    put(R_DST_CNTL, DST_FORWARD);
+    for (int now; w > 0; w -= now, x += now, from += (DWORD)now * bytes) {
+        DWORD dwords = ((DWORD)w * bytes + 3) / 4;
+        const BYTE *f = from;
+        now = w;
+        if (dwords > MOST_WIDE) {
+            dwords = MOST_WIDE;
+            now = (int)(MOST_WIDE * per);
+        }
+        for (int left = h, top = y, rows; left; left -= rows, top += rows) {
+            DWORD *head, packet = 0, space = (DWORD)(out_end - out), fit;
+            if (space < 256 || space < dwords + dwords / 16 + 8) {
+                make_room(PAGE_ROOM);
+                space = (DWORD)(out_end - out);
+            }
+            fit = (space - 8) * 16 / 17;            /* a header for 16 pixels' dwords */
+            for (rows = 1; !single && rows < left && dwords * (DWORD)(rows + 1) <= fit; rows++)
+                ;
+            put(R_DST_OFF_PITCH, single ? place(lin + (DWORD)top * pitch, 64 * bytes, bytes) : wide);
+            put(R_DST_Y_X, (DWORD)x << 16 | (single ? 0 : (DWORD)top));
+            put(R_DST_HEIGHT_WIDTH, (DWORD)now << 16 | (DWORD)rows);
+            head = out;
+            for (int r = rows; r; r--, f += from_pitch) {
+                const DWORD *g = (const DWORD *)f;
+                for (DWORD to_go = dwords; to_go;) {
+                    DWORD n = 16 - packet;
+                    if (!packet)
+                        head = out++;
+                    if (n > to_go)
+                        n = to_go;
+                    to_go -= n;
+                    packet += n;
+                    for (; n >= 4; n -= 4, g += 4, out += 4) {
+                        DWORD a = g[0], b = g[1];
+                        out[0] = a;
+                        out[1] = b;
+                        a = g[2];
+                        b = g[3];
+                        out[2] = a;
+                        out[3] = b;
+                    }
+                    for (; n; n--)
+                        *out++ = *g++;
+                    *head = (packet - 1) << 16 | INDEX(R_HOST_DATA0);
+                    packet &= 15;
+                }
+            }
+        }
+    }
+    return TRUE;
+}
+
 static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src = NULL;
@@ -335,13 +421,34 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
     dop = place(dst->fpVidMem, dst->lPitch, bytes);
-    if (!dop)
-        return NOTHANDLED;
     if (!(d->dwFlags & fills)) {
         const DDPIXELFORMAT *from;
         if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface)
             return NOTHANDLED;
         from = format_of(d->lpDDSrcSurface);
+        if (d->lpDDSrcSurface->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) {
+            src = d->lpDDSrcSurface->lpGbl;
+            if (d->dwFlags & DDBLT_KEYSRCOVERRIDE || yuv || yuv_format(from) || from->dwRGBBitCount != bytes * 8 ||
+                d->rSrc.right - d->rSrc.left != w || d->rSrc.bottom - d->rSrc.top != h)
+                return NOTHANDLED;
+            d->ddRVal = DD_OK;
+            if (w <= 0 || h <= 0)
+                return HANDLED;
+            if (still_shown(dst->fpVidMem)) {
+                d->ddRVal = DDERR_WASSTILLDRAWING;
+                return HANDLED;
+            }
+            engine_take();
+            if (!upload(dst->fpVidMem, (DWORD)dst->lPitch, bytes, dx, dy, w, h,
+                        (const BYTE *)src->fpVidMem + d->rSrc.top * src->lPitch + d->rSrc.left * (LONG)bytes, src->lPitch)) {
+                engine_wait();
+                return NOTHANDLED;
+            }
+            submit();
+            return HANDLED;
+        }
+        if (!dop)
+            return NOTHANDLED;
         code = yuv_format(from);
         /* The engine reads YUY2, and its other format is not UYVY but Y V Y U,
          * unlike the overlay's. Nothing is converted to YUV. */
@@ -363,7 +470,8 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         /* overlapping: from the end that is not overwritten first */
         if (dop == sop && (dy > sy || (dy == sy && dx > sx)))
             dir = 0;
-    }
+    } else if (!dop)
+        return NOTHANDLED;
     d->ddRVal = DD_OK;
     if (w <= 0 || h <= 0)
         return HANDLED;
