@@ -812,7 +812,16 @@ static struct {
 } vs;
 
 static DWORD fvf, stride;       /* of the vertices at hand */
-static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
+/* What changed since the registers were set: nothing, the first texture,
+ * states that say what becomes of a finished pixel, or anything else. */
+#define FRESH       0
+#define NEW_TEXTURE 1
+#define NEW_PIXELS  2
+#define STALE       4
+static DWORD stale;
+static BOOL fogs;               /* prepare() found fog, */
+static BOOL alpha_read;         /* wants the texture's alpha when a test or blending needs it, */
+static BOOL alpha_wanted;       /* and one of them did */
 static DWORD filling;           /* they are set for clear_rect() with so many bytes a pixel; 0: not */
 static BOOL moved;              /* also where they draw: the surfaces or the viewport */
 static SURF *bound;             /* the only texture, when another like it can take its place */
@@ -1011,6 +1020,7 @@ static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha
 {
     DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca = p->carg, aa = p->aarg, r = S3_TEXTURE;
     int col = p->ckind, al = p->akind;
+    alpha_read = FALSE;
 
     if (p->alpha.op == ALPHA_OLD) {
         al = t && t->alpha ? TEXEL : VERTEX;
@@ -1030,6 +1040,7 @@ static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha
             ones(A_BITS);
         al = VERTEX;
     }
+    alpha_read = al != VERTEX;
     if (!alpha_matters)
         al = VERTEX;
     if (al == TEXEL && col != TEXEL)
@@ -1572,6 +1583,78 @@ static LPDDRAWI_DDRAWSURFACE_LCL with_handle(const CONTEXT3D *c, DWORD handle)
     return l;
 }
 
+static void which_sides(const DWORD *rs)
+{
+    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
+    vs.cull_mask = vs.cull ? 0x80000000 : 0;
+    vs.cull_sign = vs.cull == 1 ? 0x80000000 : 0;
+}
+
+static DWORD depth_test(const DWORD *rs)
+{
+    return 1 | test(rs[D3DRENDERSTATE_ZFUNC]) << 4 | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1u << 8 : 0);
+}
+
+static DWORD alpha_test(const DWORD *rs)
+{
+    return AT_ENABLE | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 4 | (rs[D3DRENDERSTATE_ALPHAREF] & 255) << 16;
+}
+#define ALPHA_TEST_BITS (AT_ENABLE | 7u << 4 | 255u << 16)
+
+/* ONE and ZERO is no blending, and the chip can fog then */
+static BOOL blends(const DWORD *rs)
+{
+    return rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
+           (rs[D3DRENDERSTATE_SRCBLEND] != D3DBLEND_ONE || rs[D3DRENDERSTATE_DESTBLEND] != D3DBLEND_ZERO);
+}
+
+static DWORD blending(const DWORD *rs)
+{
+    DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
+    s = s < 14 ? s : 2;
+    d = s >= 12 ? s : d < 14 ? d : 1;       /* 12 and 13 name both factors */
+    return S3_BLEND | (s == D3DBLEND_SRCALPHASAT ? S3_SATURATE : 0) | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
+}
+#define BLENDING_BITS (S3_BLEND | S3_SATURATE | S3_SRC(7) | S3_DST(7))
+
+/* the states that repixel() knows */
+static BOOL of_pixels(DWORD state)
+{
+    switch (state) {
+    case D3DRENDERSTATE_ZFUNC:
+    case D3DRENDERSTATE_ZWRITEENABLE:
+    case D3DRENDERSTATE_ALPHATESTENABLE:
+    case D3DRENDERSTATE_ALPHAREF:
+    case D3DRENDERSTATE_ALPHAFUNC:
+    case D3DRENDERSTATE_ALPHABLENDENABLE:
+    case D3DRENDERSTATE_SRCBLEND:
+    case D3DRENDERSTATE_DESTBLEND:
+    case D3DRENDERSTATE_CULLMODE:
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Programs change these between two groups of triangles again and again,
+ * and prepare() does several times as much. With fog, or when blending
+ * begins or ends to want the texture's alpha, the vertices' colours may
+ * depend on them too: FALSE, prepare() has to do it. */
+static BOOL repixel(const CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    const BOOL blend = blends(rs), atest = rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
+
+    if (fogs || (alpha_read && alpha_wanted != (blend || atest)))
+        return FALSE;
+    alpha_wanted = blend || atest;
+    which_sides(rs);
+    if (held[ZCNTL])
+        set(ZCNTL, depth_test(rs));
+    set(SCALE3D, (held[SCALE3D] & ~BLENDING_BITS) | (blend ? blending(rs) : 0));
+    set(ALPHA, (held[ALPHA] & ~ALPHA_TEST_BITS) | (atest ? alpha_test(rs) : 0));
+    return TRUE;
+}
+
 /* brings the registers and vs up to the states; FALSE: no target */
 static BOOL prepare(CONTEXT3D *c)
 {
@@ -1636,24 +1719,20 @@ static BOOL prepare(CONTEXT3D *c)
     vs.and = 0xFFFFFFFF;
     vs.twice = vs.add = vs.mix = vs.fogged = vs.table_fog = vs.white = 0;
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
-    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
-    vs.cull_mask = vs.cull ? 0x80000000 : 0;
-    vs.cull_sign = vs.cull == 1 ? 0x80000000 : 0;
+    which_sides(rs);
     vs.affine = !rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE];
     vs.fog = rs[D3DRENDERSTATE_FOGCOLOR];
     vs.ocolor = fvf & D3DFVF_DIFFUSE ? 16 : 0;
     vs.ospecular = fvf & D3DFVF_SPECULAR ? fvf & D3DFVF_DIFFUSE ? 20 : 16 : 0;
 
     if (depth_place && rs[D3DRENDERSTATE_ZENABLE]) {
-        zc = 1 | test(rs[D3DRENDERSTATE_ZFUNC]) << 4 | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? 1u << 8 : 0);
+        zc = depth_test(rs);
         vs.how |= V_Z;
     }
     set(ZCNTL, zc);
     vs.nearer = vs.how & V_Z ? (float)(rs[D3DRENDERSTATE_ZBIAS] < 16 ? rs[D3DRENDERSTATE_ZBIAS] : 16) : 0;
 
-    /* ONE and ZERO is no blending, and the chip can fog then */
-    blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
-            (rs[D3DRENDERSTATE_SRCBLEND] != D3DBLEND_ONE || rs[D3DRENDERSTATE_DESTBLEND] != D3DBLEND_ZERO);
+    blend = blends(rs);
     atest = rs[D3DRENDERSTATE_ALPHATESTENABLE] != 0;
     vs.table_fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
     fog = rs[D3DRENDERSTATE_FOGENABLE] && (vs.ospecular || vs.table_fog);
@@ -1661,6 +1740,8 @@ static BOOL prepare(CONTEXT3D *c)
     vs.fogged = fog && blend;           /* the chip fogs or blends */
 
     r3 = light(c, &p, t, blend || atest);
+    fogs = fog;
+    alpha_wanted = blend || atest;
     if (r3 & S3_TEXTURE && !(r3 & (S3_SHADE & ~S3_TEXTURE))) {
         DWORD op = p.colour.second;
         DWORD n = c->tss[first][D3DTSS_TEXCOORDINDEX] & 0xFFFF, n2 = c->tss[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
@@ -1702,12 +1783,9 @@ static BOOL prepare(CONTEXT3D *c)
     if (r3 & S3_TEXTURE)
         r3 |= S3_EXPAND;
 
-    if (blend) {
-        DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
-        s = s < 14 ? s : 2;
-        d = s >= 12 ? s : d < 14 ? d : 1;       /* 12 and 13 name both factors */
-        r3 |= S3_BLEND | (s == D3DBLEND_SRCALPHASAT ? S3_SATURATE : 0) | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
-    } else if (fog)
+    if (blend)
+        r3 |= blending(rs);
+    else if (fog)
         r3 |= S3_FOG;
     /* ATI's driver begins with a texture that has alpha, magnified with the
      * linear filter, and stays with it, whatever the program sets. NFS III
@@ -1731,7 +1809,7 @@ static BOOL prepare(CONTEXT3D *c)
     }
     at = AT_OUR_ALPHA | 4u << 8;
     if (atest)
-        at |= AT_ENABLE | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 4 | (rs[D3DRENDERSTATE_ALPHAREF] & 255) << 16;
+        at |= alpha_test(rs);
     if (vs.specular || vs.add || vs.fogged) {
         at |= AT_SPECULAR;
         vs.how |= V_SPECULAR;
@@ -2642,7 +2720,7 @@ static void new_colours(int n, DWORD first, DWORD count, const BYTE *rgbx)
 static PARSE_UNKNOWN parse_unknown;
 
 #define READY() \
-    if (stale == NEW_TEXTURE && retexture(c)) \
+    if (stale && stale < STALE && (!(stale & NEW_TEXTURE) || retexture(c)) && (!(stale & NEW_PIXELS) || repixel(c))) \
         stale = FRESH; \
     else if (stale) { \
         forget(); \
@@ -2727,10 +2805,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                         d->lpdwRStates[s] = val;
                     if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
                         remap |= 1;
-                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val && stale == FRESH)
-                            stale = NEW_TEXTURE;
+                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val)
+                            stale |= NEW_TEXTURE;
                     } else if (c->rs[s] != val || is_old_state(s))
-                        stale = STALE;
+                        stale |= of_pixels(s) ? NEW_PIXELS : STALE;
                     c->rs[s] = val;
                     old_state(c, s, val);
                 }
@@ -2752,8 +2830,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                         replan = 1;
                     if (s->wStage || s->TSState != D3DTSS_TEXTUREMAP)
                         stale = STALE;
-                    else if (stale == FRESH)
-                        stale = NEW_TEXTURE;
+                    else
+                        stale |= NEW_TEXTURE;
                 }
             }
             break;
