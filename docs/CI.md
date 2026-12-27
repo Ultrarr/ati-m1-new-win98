@@ -18,9 +18,10 @@ Pro PCI, 8 МБ) и запускает каждый тест на своей к�
 | `ddtest32` | то же в 32 бита |
 | `gditest8`, `gditest16`, `gditest32` | `GDITEST`: рисование окон чипом против рисования в памяти |
 | `gdibitmap8`, `gdibitmap16` | то же на картинке окна (`CreateCompatibleBitmap`), которая лежит в видеопамяти |
-| `d3dtest` | `D3DTEST`: 78 проверок Direct3D против программного устройства win98rw |
+| `d3dtest` | `D3DTEST`: 91 проверка Direct3D против программного устройства win98rw |
 | `d3dold` | `D3DOLD`: 14 сцен через вызовы DirectX 5 и те же 14 через DirectX 3 |
-| `d3bench` | `D3BENCH /E /F 4`: картинки в DirectX 6, 7 и 8 те же, что у штатного драйвера |
+| `d3bench` | `D3BENCH /E /F 10`: картинки в DirectX 6, 7 и 8 те же, что у штатного драйвера |
+| `overlay16`, `overlay32` | `OVTEST` на Rage XL: на снимках экрана видео там и такое, как должно быть. У этой карты оверлей как у Mobility, с `YV12` |
 | `haltest` | `HALTEST /T` из win98rw |
 
 Журналы, а при зависании и снимок экрана лежат в артефакте `logs`.

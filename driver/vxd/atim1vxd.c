@@ -29,9 +29,9 @@ DDB VXD_DDB = {
 /* registers as PUSHAD leaves them */
 typedef struct { DWORD edi, esi, ebp, esp, ebx, edx, ecx, eax; } REGS;
 
-/* Rage Pro and LT Pro (for the emulator) and Mobility M1/P/M */
+/* Rage Pro, XL and LT Pro (for the emulator) and Mobility M1/P/M */
 static const WORD ids[] = { 0x4C4D, 0x4C52, 0x4C4E, 0x4C53, 0x4C42, 0x4C44, 0x4C47, 0x4C49, 0x4C50,
-                            0x4742, 0x4744, 0x4747, 0x4749, 0x4750, 0x4751, 0 };
+                            0x4742, 0x4744, 0x4747, 0x4749, 0x4750, 0x4751, 0x4752, 0 };
 
 static M1INFO *info;
 static DWORD *table;

@@ -397,6 +397,16 @@ static HRESULT s_switch(const struct api *a)          /* another texture for eve
     return S_OK;
 }
 
+static HRESULT s_states(const struct api *a)          /* every second square blended */
+{
+    a->texture(0);
+    for (int i = 0; i < SMALL; i += 2) {
+        a->mode(1, i / 2 & 1);
+        TRY(a->draw(small[i], 2));
+    }
+    return S_OK;
+}
+
 static DWORD seed;
 
 static HRESULT s_upload(const struct api *a)          /* new contents for all textures, each drawn once */
@@ -420,6 +430,7 @@ static const struct scene { const char *name; HRESULT (*draw)(const struct api *
     { "tri_tex_z", s_tritex, SMALL, "triangles/s" },
     { "small_draws", s_draws, SMALL / 2, "draws/s" },
     { "texture_switch", s_switch, SMALL / 2, "draws/s" },
+    { "state_switch", s_states, SMALL / 2, "draws/s" },
     { "texture_upload", s_upload, NTEX * TEXSIZE * TEXSIZE * 2 / 1024, "KB/s" },
 };
 

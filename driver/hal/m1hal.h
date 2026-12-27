@@ -62,6 +62,42 @@ DWORD place(DWORD lin, DWORD pitch, DWORD bytes);
 BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, const RECT *from, const DWORD *key,
              DWORD code);
 
+/* the overlay's numbers for formats in YUV */
+#define PLANAR      10          /* Y, then U and V of half the size */
+#define PACKED_YUY2 11
+#define PACKED_UYVY 12
+
+/* atim1ov.c */
+typedef struct {                 /* missing in MinGW's ddrawi.h */
+    LPDDRAWI_DIRECTDRAW_GBL lpDD;
+    LPDDRAWI_DDRAWSURFACE_LCL lpDDSrcSurface, lpDDDestSurface;
+    LONG lXPos, lYPos;
+    HRESULT ddRVal;
+    void *cb;
+} OVERLAYPOSDATA;
+typedef struct {
+    LPDDRAWI_DIRECTDRAW_GBL lpDD;
+    LPDDRAWI_DDRAWSURFACE_LCL lpDDSurface;
+    DWORD dwFlags;
+    DDCOLORKEY ckNew;
+    HRESULT ddRVal;
+    void *cb;
+} COLORKEYDATA;
+DWORD yuv_format(const DDPIXELFORMAT *p);   /* the chip's number, or 0 */
+BOOL yuv_can_create(LPDDSURFACEDESC s);
+void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap);
+void overlay_hide(LPDDRAWI_DDRAWSURFACE_LCL l); /* if it is this one, or lies over this one */
+void overlay_lost(void);
+void overlay_flip(DWORD lin);
+DWORD WINAPI UpdateOverlay(LPDDHAL_UPDATEOVERLAYDATA d);
+DWORD WINAPI SetOverlayPosition(OVERLAYPOSDATA *d);
+DWORD WINAPI SetColorKey(COLORKEYDATA *d);
+
+/* DDRAW's: memory for surfaces */
+typedef struct { DWORD start, pitch, reserved[2]; } ALIGNMENT;
+DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
+DECLSPEC_IMPORT void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
+
 /* atim1d3d.c */
 extern int in_3d;               /* the engine's registers are set for triangles */
 void leave_3d(void);
