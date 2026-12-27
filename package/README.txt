@@ -58,7 +58,7 @@ Windows не загружается: включите ноутбук, держи
      D3DTEST.EXE             Direct3D, 91 проверка
      D3DOLD.EXE              Direct3D для игр времён DirectX 3 и 5
      D3BENCH.EXE             скорость Direct3D
-     GLTEST.EXE              OpenGL, 829 проверок
+     GLTEST.EXE              OpenGL, 890 проверок
      GLBENCH.EXE             скорость OpenGL
      OVTEST.EXE              видео поверх экрана: 10 картинок из красной, зелёной,
                              синей и белой (или жёлтой) четвертей
