@@ -111,8 +111,7 @@ void *memcpy(void *d, const void *s, size_t n)
 
 #define CI8 2                           /* numbers of colours in a palette */
 #define RGB332 7
-#define Y8 8                            /* grey */
-#define ONE_BYTE(chip) ((chip) == CI8 || (chip) == RGB332 || (chip) == Y8)
+#define ONE_BYTE(chip) ((chip) == CI8 || (chip) == RGB332)
 typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
 static const FORMAT texture_formats[] = {
     { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
@@ -122,20 +121,17 @@ static const FORMAT texture_formats[] = {
     { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
     { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
     { 8,  0,          0xE0,     0x1C,   0x03,   7 },
-    { 8,  0,          0xFF,     0,      0,      Y8 },
     { 8,  0,          0,        0,      0,      CI8 },
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
 
 static const FORMAT *find_format(const DDPIXELFORMAT *p)
 {
-    if (p->dwFlags & DDPF_LUMINANCE)    /* the depth and mask are in the same places */
-        return p->dwRGBBitCount == 8 && p->dwRBitMask == 0xFF && !(p->dwFlags & DDPF_ALPHAPIXELS) ? &texture_formats[NFORMATS - 2] : NULL;
     if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_ZBUFFER))
         return NULL;
     if (p->dwFlags & DDPF_PALETTEINDEXED8)
         return p->dwRGBBitCount == 8 ? &texture_formats[NFORMATS - 1] : NULL;
-    for (DWORD i = 0; i < NFORMATS - 2; i++) {
+    for (DWORD i = 0; i < NFORMATS - 1; i++) {
         const FORMAT *f = &texture_formats[i];
         if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
             f->a == (p->dwFlags & DDPF_ALPHAPIXELS ? p->dwRGBAlphaBitMask : 0))
@@ -3085,7 +3081,7 @@ void d3d_init(M1CB32 *cb)
         s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
         s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
         s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-        s->ddpfPixelFormat.dwFlags = (f->chip == Y8 ? DDPF_LUMINANCE : DDPF_RGB) | (f->a ? DDPF_ALPHAPIXELS : 0) | (f->chip == CI8 ? DDPF_PALETTEINDEXED8 : 0);
+        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0) | (f->chip == CI8 ? DDPF_PALETTEINDEXED8 : 0);
         s->ddpfPixelFormat.dwRGBBitCount = f->bits;
         s->ddpfPixelFormat.dwRBitMask = f->r;
         s->ddpfPixelFormat.dwGBitMask = f->g;
