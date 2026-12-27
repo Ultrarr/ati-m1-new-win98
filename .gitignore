@@ -16,3 +16,4 @@ bench/GLBENCH.EXE
 /driver/build/
 bench/bxgart/PCIMP.PCI
 bench/bxgart/libpcidll.a
+bench/*.COM

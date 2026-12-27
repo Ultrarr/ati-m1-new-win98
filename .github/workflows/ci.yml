@@ -56,7 +56,7 @@ jobs:
           mkdir out
           i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
             -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c bench/start.c
-          if [ -f bench/Makefile ]; then make -C bench; cp bench/*.EXE out/; fi
+          if [ -f bench/Makefile ]; then make -C bench; cp bench/*.EXE bench/*.COM out/; fi
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
           if [ -d driver/build ]; then

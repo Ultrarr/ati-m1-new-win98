@@ -11,6 +11,10 @@
 #include "vxd.h"
 #include "vxd_lib.h"
 #include "vxd_vdd.h"
+#define IO_IN8
+#define IO_OUT8
+#define IO_IN16
+#define IO_OUT16
 #define IO_IN32
 #define IO_OUT32
 #include "io32.h"
@@ -29,6 +33,12 @@ DDB VXD_DDB = {
 /* registers as PUSHAD leaves them */
 typedef struct { DWORD edi, esi, ebp, esp, ebx, edx, ecx, eax; } REGS;
 
+/* index and data in the block of ports: CLOCK_CNTL (byte 1 the PLL register,
+ * its bit 1: write; byte 2 the data), LCD_INDEX and LCD_DATA (Mobility, XL) */
+typedef struct { BYTE index, index_len, data, data_len, no_write; } PORTPAIR;
+static const PORTPAIR pairs[] = { { 0x91, 1, 0x92, 1, 0x02 }, { 0xA4, 1, 0xA8, 4, 0 }, { 0 } };
+#include "dosports.h"
+
 /* Rage Pro, XL and LT Pro (for the emulator) and Mobility M1/P/M */
 static const WORD ids[] = { 0x4C4D, 0x4C52, 0x4C4E, 0x4C53, 0x4C42, 0x4C44, 0x4C47, 0x4C49, 0x4C50,
                             0x4742, 0x4744, 0x4747, 0x4749, 0x4750, 0x4751, 0x4752, 0 };
@@ -36,6 +46,8 @@ static const WORD ids[] = { 0x4C4D, 0x4C52, 0x4C4E, 0x4C53, 0x4C42, 0x4C44, 0x4C
 static M1INFO *info;
 static DWORD *table;
 static DWORD table_len;
+static DWORD io_bar;            /* PCI base address 1: the block of ports */
+static DWORD io_select;         /* PCI register 40h, bits 0-1: the older ports, bit 2: the block */
 
 static DWORD pci(DWORD dev, DWORD reg)
 {
@@ -136,6 +148,9 @@ static BOOL init_card(void)
     if (info->fb_lin == 0xFFFFFFFFul)
         return FALSE;
     info->vram = 0x7FF000ul;    /* the registers are also at the end of the aperture */
+    if (pci(dev, 4) & 1)
+        io_bar = pci(dev, 0x14);
+    io_select = pci(dev, 0x40);
     aux = pci(dev, 0x18) & 0xFFFFF000ul;
     if (!(aux && regs_at(_MapPhysToLinear(aux, 0x1000, 0))) && !regs_at(info->fb_lin + 0x7FF800ul))
         return FALSE;
@@ -174,7 +189,7 @@ DWORD __stdcall get_total_vram(REGS *r)
 DWORD __stdcall pre_hires_to_vga(REGS *r)
 {
     long n;
-    (void)r;
+    mode_change_on(r);
     for (n = 0; n < 2000000l && ((reg(R_FIFO_STAT) & 0xFFFF) || (reg(R_GUI_STAT) & 1)); n++)
         ;
     *(volatile BYTE *)(info->regs_lin + R_GEN_TEST_CNTL) &= ~HWCURSOR_ENABLE;
@@ -197,6 +212,21 @@ ENTRY(register_display_driver)
 ENTRY(get_chip_id)
 ENTRY(get_total_vram)
 ENTRY(pre_hires_to_vga)
+ENTRY(mode_change_on)
+ENTRY(mode_change_off)
+
+/* The ports a program in a DOS window must not write: the block, or the
+ * mach64's own 32 times 4 ports, one group every 1024. */
+static void trap_ports(void)
+{
+    static const WORD bases[] = { 0x2EC, 0x1CC, 0x1C8, 0 };
+    DWORD i, base = bases[io_select & 3];
+    if (io_select & 4)
+        trap_block(io_bar);
+    else if (base)
+        for (i = 0; i < 128; i++)
+            trap_port((i / 4 << 10) + base + i % 4);
+}
 
 static void get_dispatch_table(void)
 {
@@ -219,6 +249,10 @@ DWORD __stdcall device_init(void)
     table[GET_CHIP_ID] = (DWORD)get_chip_id_entry;
     table[GET_TOTAL_VRAM_SIZE] = (DWORD)get_total_vram_entry;
     table[PRE_HIRES_TO_VGA] = (DWORD)pre_hires_to_vga_entry;
+    table[PRE_VGA_TO_HIRES] = (DWORD)mode_change_on_entry;
+    table[POST_HIRES_TO_VGA] = table[POST_VGA_TO_HIRES] = (DWORD)mode_change_off_entry;
+    get_sys_vm();
+    trap_ports();
     return 1;
 }
 

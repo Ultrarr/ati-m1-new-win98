@@ -25,7 +25,7 @@ from pathlib import Path
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
 DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1gl.dll", "atim1.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE", "GLTEST.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE", "GLTEST.EXE", "DOSVGA.COM")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
             "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "mesh": "efc2cab3", "texture_upload": "adea73ef"}
@@ -280,6 +280,8 @@ def main():
             ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM1GL", "32 bpp", "GLTEST: PASS"], 240),
             ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
             ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
+            ("dosvga", [r"C:\DOSVGA.COM", r"C:\DOSVGA.COM /F", r"C:\DOSVGA.COM", r"C:\DDTEST.EXE /B 16 /N 500"],
+             ["DOSVGA: PASS", "DDTEST: PASS"], 180),
             ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
         ]
     else:
@@ -289,7 +291,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DOSVGA", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()
