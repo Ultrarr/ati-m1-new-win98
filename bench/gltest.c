@@ -1360,13 +1360,83 @@ static void s_swap(void)
     ReleaseDC(NULL, s);
 }
 
+/* A floor that reaches far, each level of its texture in a colour of its
+ * own: the first one near, not too small ones farther on. */
+static void s_floor(void)
+{
+    static const BYTE level[7][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 }, { 255, 0, 255 }, { 0, 255, 255 }, { 255, 255, 255 } };
+    static BYTE t[64 * 64 * 3];
+    GLuint n;
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    for (int l = 0; l < 7; l++) {
+        for (int i = 0; i < 64 * 64 * 3; i++)
+            t[i] = level[l][i % 3];
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGB, 64 >> l, 64 >> l, 0, GL_RGB, GL_UNSIGNED_BYTE, t);
+    }
+    glEnable(GL_TEXTURE_2D);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glFrustum(-1, 1, -1, 1, 1, 100);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glBegin(GL_POLYGON);                /* 32 texels a unit, 128 pixels a unit at 1: depth * depth / 4 texels a row */
+    glTexCoord2f(-6, 0); glVertex3f(-12, -1, -1);
+    glTexCoord2f(6, 0); glVertex3f(12, -1, -1);
+    glTexCoord2f(6, 12); glVertex3f(12, -1, -25);
+    glTexCoord2f(-6, 12); glVertex3f(-12, -1, -25);
+    glEnd();
+    see(128, 4, 255, 0, 0, "near: the first level"); see(20, 40, 255, 0, 0, "1.4 deep, to the left");
+    see(128, 54, 255, 0, 0, "1.7 deep: 0.7 texels a row");
+    {                                   /* 4.7 deep: 5.6 texels a row, level 2.5 */
+        BYTE p[3];
+        glReadPixels(128, 100, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, p);
+        is((p[2] > 200 && p[0] < 50 && p[1] < 50) || (p[0] > 200 && p[1] > 200 && p[2] < 50), 1, "4.7 deep: level 2 or 3");
+    }
+    glDeleteTextures(1, &n);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    ERR(0);
+}
+/* a dark grey light map: no tint, neither from 5 and 6 bits nor from the dither */
+static void s_dark(void)
+{
+    static const BYTE grey[4] = { 12, 20, 28, 45 };
+    static BYTE p[16 * 16 * 3];
+    BYTE t[16 * 4];
+    GLuint n;
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_DITHER);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (int g = 0; g < 4; g++) {
+        int sum[3] = { 0, 0, 0 };
+        memset(t, grey[g], sizeof t);
+        glTexImage2D(GL_TEXTURE_2D, 0, 3, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+        quad(g * 40, 0, g * 40 + 32, 32, 0);
+        glReadPixels(g * 40 + 8, 8, 16, 16, GL_RGB, GL_UNSIGNED_BYTE, p);
+        for (int i = 0; i < 16 * 16 * 3; i++)
+            sum[i % 3] += p[i];
+        is(abs(sum[0] - sum[1]) <= 3 * 256 && abs(sum[2] - sum[1]) <= 3 * 256, 1, "a dark grey without a tint");
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glDeleteTextures(1, &n);
+    ERR(0);
+}
+
 static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "clear", s_clear }, { "edges", s_edges }, { "shade", s_shade }, { "depth", s_depth }, { "cull", s_cull }, { "blend", s_blend },
     { "alpha", s_alpha }, { "environments", s_env }, { "texture", s_texture }, { "formats", s_formats }, { "multitexture", s_multi },
     { "perspective", s_perspective }, { "near plane", s_near }, { "light", s_light }, { "fog", s_fog }, { "clip planes", s_clip }, { "lines", s_lines },
     { "arrays", s_arrays }, { "lists", s_lists }, { "pixels", s_pixels }, { "states", s_state }, { "evaluators", s_eval },
     { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
-    { "masks", s_mask }, { "swap", s_swap } };
+    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark } };
 
 static void save(int n)
 {

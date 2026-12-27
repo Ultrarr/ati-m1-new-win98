@@ -355,6 +355,7 @@ extern struct CHIP {
     BYTE blend_env;                     /* vertex colours are to be changed, see environments() */
     DWORD env_down;                     /* FFh for each colour that the texture lowers */
     BOOL specular;                      /* vertices bring it */
+    float mip_w, mip_h;                 /* the first texture's size; mip_w 0: it has no smaller levels */
 } chip;
 
 BOOL chip_start(void);
