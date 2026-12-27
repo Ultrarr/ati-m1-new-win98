@@ -28,7 +28,7 @@ DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1gl.dll", "atim1.i
 BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE", "GLTEST.EXE")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
-            "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "texture_upload": "adea73ef"}
+            "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "mesh": "efc2cab3", "texture_upload": "adea73ef"}
 
 PRO, XL = "mach64_ragepro_pci", "mach64_ragexl_pci"
 # What OVTEST shows: colours (red 1, green 2, blue 4) in the middle of the
