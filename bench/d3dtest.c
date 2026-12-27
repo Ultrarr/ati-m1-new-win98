@@ -660,6 +660,22 @@ static void s_table_exp(void) { tex(0, T565); deep_fog(D3DFOG_EXP, 0, 1, 2); }
 static void s_table_exp2(void) { deep_fog(D3DFOG_EXP2, 0, 1, 2); }
 static void s_table_blend(void) { alpha_blend(); deep_fog(D3DFOG_LINEAR, 0, 1, 1); }
 
+/* signs on a slanted wall, cut into other triangles than the wall */
+static void s_zbias(void)
+{
+    const struct vtx wall[4] = { at(0, 0, .1f, 1, 0xFF4060A0, NONE, 0, 0), at(W, 0, .7f, 1, 0xFF4060A0, NONE, 0, 0),
+                                 at(0, H, .3f, 1, 0xFF4060A0, NONE, 0, 0), at(W, H, .9f, 1, 0xFF4060A0, NONE, 0, 0) };
+    draw(D3DPT_TRIANGLESTRIP, wall, 4);
+    rs(D3DRENDERSTATE_ZFUNC, on == &hw ? D3DCMP_LESS : D3DCMP_ALWAYS);
+    rs(D3DRENDERSTATE_ZBIAS, 2);
+    for (int i = 0; i < 6; i++) {
+        const float x = 10 + 40 * (float)i, y = 20 + 10 * (float)(i & 1);
+#define ON_WALL(px, py) at(px, py, .1f + .6f * (px) / W + .2f * (py) / H, 1, 0xFFFFC020, NONE, 0, 0)
+        const struct vtx sign[3] = { ON_WALL(x, y), ON_WALL(x + 33, y + 7), ON_WALL(x + 5, y + 71) };
+        draw(D3DPT_TRIANGLELIST, sign, 3);
+    }
+}
+
 static const struct { const char *name; void (*draw)(void); int off; } scenes[] = {
 #define S(f, off) { #f, f, off }
     S(s_shaded, 10), S(s_565, 16), S(s_1555, 18), S(s_4444, 22), S(s_8888, 18), S(s_replace, 22), S(s_replace_da, 18),
@@ -681,7 +697,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_bias_sharp, 16), S(s_bias_soft, 16),
     S(s_blend_saturate, 18), S(s_factor_alpha, 18), S(s_factor_alpha_back, 18), S(s_two_factor_alpha, 26), S(s_diffuse_alpha, 26),
     S(s_add_smooth, 18), S(s_add_smooth_factor, 18), S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18),
-    S(s_table_blend, 24),
+    S(s_table_blend, 24), S(s_zbias, 10),
 };
 
 static void defaults(void)
@@ -691,7 +707,7 @@ static void defaults(void)
         { D3DRENDERSTATE_ZWRITEENABLE, TRUE }, { D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL },
         { D3DRENDERSTATE_ALPHABLENDENABLE, FALSE }, { D3DRENDERSTATE_ALPHATESTENABLE, FALSE },
         { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
-        { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
+        { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_ZBIAS, 0 }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
         { D3DRENDERSTATE_FILLMODE, D3DFILL_SOLID }, { D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE },
     };
     for (DWORD i = 0; i < sizeof r / sizeof *r; i++)
