@@ -485,6 +485,7 @@ typedef struct context3d {
     int vx, vy, vw, vh;         /* the viewport */
     DWORD rs[STATES];
     DWORD tss[2][STAGE_STATES];
+    BOOL dithers;               /* also when the program has not asked */
 } CONTEXT3D;
 #define CONTEXTS 32
 static CONTEXT3D contexts[CONTEXTS];
@@ -1705,7 +1706,12 @@ static BOOL prepare(CONTEXT3D *c)
         r3 |= S3_BLEND | (s == D3DBLEND_SRCALPHASAT ? S3_SATURATE : 0) | S3_SRC(src_factor[s]) | S3_DST(dst_factor[d]);
     } else if (fog)
         r3 |= S3_FOG;
-    if (rs[D3DRENDERSTATE_DITHERENABLE])
+    /* ATI's driver begins with a texture that has alpha, magnified with the
+     * linear filter, and stays with it, whatever the program sets. NFS III
+     * asks for none, and with ATI's driver its races are dithered. */
+    if (t && t->alpha && c->tss[first][D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
+        c->dithers = TRUE;
+    if (rs[D3DRENDERSTATE_DITHERENABLE] || c->dithers)
         r3 |= S3_DITHER | S3_DITHER_TABLE;
     set(SCALE3D, r3);
     set(WIDTHS, widths);
