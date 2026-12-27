@@ -798,6 +798,7 @@ static struct {
     DWORD add_xor, add_and, add_or;     /* and those of the colour that is added */
     int ocolor, ospecular, ouv, ouv2;   /* offsets in the vertex; 0: it has none */
     int from;                   /* the first of a vertex's registers that is sent */
+    float nearer;               /* ZBIAS. The chip has none: triangle() moves the depths */
     BOOL nothing;               /* no pixel can be drawn */
     BOOL flat, affine;
     BOOL white;                 /* the vertex has no colour: ocolor is any dword */
@@ -1648,6 +1649,7 @@ static BOOL prepare(CONTEXT3D *c)
         vs.how |= V_Z;
     }
     set(ZCNTL, zc);
+    vs.nearer = vs.how & V_Z ? (float)(rs[D3DRENDERSTATE_ZBIAS] < 16 ? rs[D3DRENDERSTATE_ZBIAS] : 16) : 0;
 
     /* ONE and ZERO is no blending, and the chip can fog then */
     blend = rs[D3DRENDERSTATE_ALPHABLENDENABLE] &&
@@ -1846,6 +1848,8 @@ static DWORD colours(const BYTE *v, DWORD *specular)
     return c;
 }
 
+static float push;              /* what ZBIAS takes from this triangle's depths */
+
 static inline void send_vertex(int n, const BYTE *v)
 {
     const TLV *p = (const TLV *)v;
@@ -1887,8 +1891,8 @@ static inline void send_vertex(int n, const BYTE *v)
         r[3] = special;
     if (how & V_Z) {
         /* 1 + z has z in its 23 low bits; the register wants 32 */
-        DWORD z = bits(p->z * (65535.0f / 65536.0f) + 1.0f);
-        r[4] = z >> 23 == 127 ? z << 9 : (LONG)bits(p->z) < 0 ? 0 : 0xFFFF0000;
+        DWORD z = bits((p->z - push) * (65535.0f / 65536.0f) + 1.0f);
+        r[4] = z >> 23 == 127 ? z << 9 : z < 0x3F800000 || (LONG)z < 0 ? 0 : 0xFFFF0000;
     } else if (vs.from < 4)
         r[4] = 0;
     r[5] = color;
@@ -1896,6 +1900,24 @@ static inline void send_vertex(int n, const BYTE *v)
 }
 
 #define PER_VERTEX 10
+
+/* ZBIAS brings a triangle nearer by so many steps of the depth buffer and of
+ * its own slope: what its depth changes by from one pixel to the next. The
+ * slope is needed because the chip has the corners in quarters of a pixel,
+ * so that two triangles of one wall differ by a part of that change. */
+static float nearer_by(const TLV *a, const TLV *b, const TLV *c, float area)
+{
+    const float az = a->z - c->z, bz = b->z - c->z;
+    float dx = (az * (b->y - c->y) - bz * (a->y - c->y)) / area;
+    float dy = (bz * (a->x - c->x) - az * (b->x - c->x)) / area;
+
+    dx = dx < 0 ? -dx : dx;
+    dy = dy < 0 ? -dy : dy;
+    dx = dx > dy ? dx : dy;
+    if (dx > 1.0f / 64)         /* nearly on edge: its slope is not to be trusted */
+        dx = 1.0f / 64;
+    return vs.nearer * (dx + 1.0f / 65536);
+}
 
 static void triangle(const BYTE *a, const BYTE *b, const BYTE *c)
 {
@@ -1907,6 +1929,11 @@ static void triangle(const BYTE *a, const BYTE *b, const BYTE *c)
 
     if (area == 0.0f || (vs.cull && (area > 0.0f) == (vs.cull == 1)))
         return;
+    if (vs.nearer != 0) {
+        push = nearer_by((const TLV *)a, (const TLV *)b, (const TLV *)c, area);
+        forget();               /* a neighbour's corners have other depths */
+    } else
+        push = 0;
     /* those already there, and the rest into the free slots */
     na = slot[0] == a ? 0 : slot[1] == a ? 1 : slot[2] == a ? 2 : -1;
     nb = slot[0] == b ? 0 : slot[1] == b ? 1 : slot[2] == b ? 2 : -1;
@@ -2368,7 +2395,7 @@ static const COPY *fast;
 static void choose(void)
 {
     const COPY *c = &copies[vs.how | (vs.affine && vs.how & V_TEXTURE ? V_AFFINE : 0)];
-    fast = bm && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT && c->list ? c : NULL;
+    fast = bm && vs.nearer == 0 && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT && c->list ? c : NULL;
 }
 
 /* a strip or a fan with indices, as a list */
@@ -3051,7 +3078,7 @@ static void prim_caps(D3DPRIMCAPS *p)
     p->dwSize = sizeof *p;
     p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
     p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX |
-                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_MIPMAPLODBIAS;
+                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_ZBIAS;
     p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
     p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
                         D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
