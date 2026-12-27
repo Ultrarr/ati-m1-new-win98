@@ -180,6 +180,31 @@ static void two_textures(void)
     glDisable(GL_TEXTURE_2D);
     ActiveTexture(GL_TEXTURE0_ARB);
 }
+/* corridors: polygons that reach far, with all levels of a texture */
+static void floors(void)
+{
+    static GLuint n;
+    if (!n) {
+        glGenTextures(1, &n);
+        glBindTexture(GL_TEXTURE_2D, n);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+        for (int l = 0; l < 7; l++)
+            glTexImage2D(GL_TEXTURE_2D, l, 3, 64 >> l, 64 >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, n);
+    for (int i = 0; i < 144; i++) {
+        float x = (float)(i / 4 % 6) - 3, y = (float)(i / 24 % 6) - 3;
+        static const BYTE side[4][4] = { { 0, 0, 1, 0 }, { 1, 0, 1, 1 }, { 1, 1, 0, 1 }, { 0, 1, 0, 0 } };
+        const BYTE *s = side[i & 3];
+        glBegin(GL_POLYGON);
+        glTexCoord2f(0, 0); glVertex3f(x + s[0], y + s[1], 0);
+        glTexCoord2f(1, 0); glVertex3f(x + s[2], y + s[3], 0);
+        glTexCoord2f(1, 8); glVertex3f(x + s[2], y + s[3], -12);
+        glTexCoord2f(0, 8); glVertex3f(x + s[0], y + s[1], -12);
+        glEnd();
+    }
+}
 /* as Quake II draws its walls: each polygon with a texture and a light map */
 static void walls(void)
 {
@@ -367,7 +392,8 @@ static const struct { const char *name; void (*f)(void); } tests[] = {
     { "vertex arrays", elements }, { "one light", light_one }, { "three lights", light_three }, { "fog", fog },
     { "clipped", clipped }, { "display list", list }, { "many textures", many_textures }, { "many states", many_states },
     { "small uploads", upload }, { "large upload", large_upload }, { "text", text }, { "lines", lines }, { "points", points },
-    { "glDrawPixels", draw_pixels }, { "glReadPixels", read_pixels }, { "walls, 2 textures", walls } };
+    { "glDrawPixels", draw_pixels }, { "glReadPixels", read_pixels }, { "walls, 2 textures", walls },
+    { "corridors", floors } };
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {

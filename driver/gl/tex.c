@@ -318,7 +318,9 @@ static GLenum base_of(GLint f)
     return 0;
 }
 
-static int format_for(GLint internal, GLenum base)
+/* small: one without other levels, as light maps are. Dark greys of 5 and 6
+ * bits have a tint, which light spreads over whole walls. */
+static int format_for(GLint internal, GLenum base, BOOL small)
 {
     BOOL deep = gc->win && gc->win->bpp == 32;
     if (internal == GL_RGB5_A1)
@@ -326,7 +328,7 @@ static int format_for(GLint internal, GLenum base)
     if (internal == GL_RGBA4 || internal == GL_RGBA2)
         return F_4444;
     if (base == GL_RGB || base == GL_LUMINANCE)
-        return deep && internal != GL_RGB5 && internal != GL_RGB4 && internal != GL_R3_G3_B2 ? F_8888 : F_565;
+        return deep && internal != GL_RGB5 && internal != GL_RGB4 && internal != GL_R3_G3_B2 ? F_8888 : small && (internal == GL_RGB || internal == 3 || internal == GL_LUMINANCE || internal == 1) ? F_8888 : F_565;
     return deep ? F_8888 : F_4444;
 }
 
@@ -581,7 +583,8 @@ static LEVEL *new_level(GLenum target, int level, GLint internal, int w, int h, 
         return NULL;
     }
     l = &t->level[level];
-    format = internal >= GL_COLOR_INDEX1_EXT && internal <= GL_COLOR_INDEX8_EXT ? F_P8 : format_for(internal, base);
+    format = internal >= GL_COLOR_INDEX1_EXT && internal <= GL_COLOR_INDEX8_EXT ? F_P8 :
+             format_for(internal, base, !level && (t->min == GL_LINEAR || t->min == GL_NEAREST) && iw <= 128 && ih <= 128);
     if (level && t->level[0].data)      /* one surface has one format */
         format = t->format;
     if (t->nsurface && (format != t->format || l->w != iw || l->h != ih || !l->data))
@@ -925,7 +928,7 @@ API(void, GetTexLevelParameterfv)(GLenum target, GLint level, GLenum name, GLflo
     if (l->w) {
         GLenum base = base_of(l->internal);
         static const BYTE size[][4] = { { 0, 0, 0, 0 }, { 5, 6, 5, 0 }, { 5, 5, 5, 1 }, { 4, 4, 4, 4 }, { 8, 8, 8, 8 }, { 5, 6, 5, 0 } };
-        const BYTE *s = size[t ? t->format : format_for(l->internal, base)];
+        const BYTE *s = size[t ? t->format : format_for(l->internal, base, FALSE)];
         if (base == GL_RGB || base == GL_RGBA)
             bits[0] = s[0], bits[1] = s[1], bits[2] = s[2];
         if (base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA)

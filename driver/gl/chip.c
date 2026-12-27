@@ -724,6 +724,13 @@ static void stage_off(int stage)
     ts(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 }
 
+/* what the CPU has to know of the levels, see deep_polygon() */
+static void levels_of(const TEX *t)
+{
+    chip.mip_w = t && t->nsurface > 1 ? (float)t->level[0].w : 0;
+    chip.mip_h = t && t->nsurface > 1 ? (float)t->level[0].h : 0;
+}
+
 static GLenum shown_base[2];            /* what the stages were set for, */
 static int shown_n;                     /* and how many; -1: chip_rebind() cannot do it */
 
@@ -745,6 +752,7 @@ BOOL chip_rebind(void)
         ts(i, D3DTSS_TEXTUREMAP, t[i]->handle);
         wraps(i, t[i]);
     }
+    levels_of(t[0]);
     return TRUE;
 }
 
@@ -833,6 +841,7 @@ static void environments(void)
         chip_flush();
         chip.stride = 40;
     }
+    levels_of(n ? t[0] : NULL);
     if (!n) {
         chip.unit[0] = chip.unit[1] = -1;
         ts(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
@@ -879,7 +888,9 @@ static void environments(void)
         ts(i, D3DTSS_TEXCOORDINDEX, (DWORD)i);
         ts(i, D3DTSS_TEXTUREMAP, t[i]->handle);
         {
-            union { float f; DWORD d; } bias = { u[i]->bias };
+            /* The chip's level is never below the right one and up to half a
+             * one above, see deep_polygon(), and it rounds up. */
+            union { float f; DWORD d; } bias = { u[i]->bias - (t[i]->nsurface > 1 ? 0.5f : 0) };
             ts(i, D3DTSS_MIPMAPLODBIAS, bias.d);
         }
         wraps(i, t[i]);
