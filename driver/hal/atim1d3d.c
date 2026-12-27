@@ -486,6 +486,7 @@ typedef struct context3d {
     DWORD rs[STATES];
     DWORD tss[2][STAGE_STATES];
     BOOL dithers;               /* also when the program has not asked */
+    BOOL opengl;                /* never does: glDisable(GL_DITHER) counts, and so do glDrawPixels' values */
 } CONTEXT3D;
 #define CONTEXTS 32
 static CONTEXT3D contexts[CONTEXTS];
@@ -1709,7 +1710,7 @@ static BOOL prepare(CONTEXT3D *c)
     /* ATI's driver begins with a texture that has alpha, magnified with the
      * linear filter, and stays with it, whatever the program sets. NFS III
      * asks for none, and with ATI's driver its races are dithered. */
-    if (t && t->alpha && c->tss[first][D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
+    if (!c->opengl && t && t->alpha && c->tss[first][D3DTSS_MAGFILTER] >= D3DTFG_LINEAR)
         c->dithers = TRUE;
     if (rs[D3DRENDERSTATE_DITHERENABLE] || c->dithers)
         r3 |= S3_DITHER | S3_DITHER_TABLE;
@@ -3195,8 +3196,16 @@ void d3d_init(M1CB32 *cb)
 
 /* for ATIM1GL.DLL, which draws without Direct3D's runtime */
 static void WINAPI wait_for_chip(void) { engine_wait(); }
+static DWORD WINAPI create_for_opengl(LPD3DHAL_CONTEXTCREATEDATA d)
+{
+    DWORD r = ContextCreate(d);
+    if (d->ddrval == DD_OK)
+        find_context(d->dwhContext)->opengl = TRUE;
+    return r;
+}
+
 const M1GLHAL *WINAPI OpenGLCalls(DWORD version)
 {
-    static const M1GLHAL calls = { ContextCreate, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
+    static const M1GLHAL calls = { create_for_opengl, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
     return version == M1GLHAL_VERSION && m1 ? &calls : NULL;
 }
