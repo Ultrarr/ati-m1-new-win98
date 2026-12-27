@@ -2168,8 +2168,8 @@ typedef struct {
     BYTE todo;                          /* vertices that no slot has; 4: a vertex twice */
     BYTE fresh;                         /* their slots, as bits */
     BYTE first;                         /* the slot of the program's first vertex */
-    BYTE corner[2], slot[2];            /* with one or two to do */
-    DWORD flip;
+    BYTE slot, corner[2], slot2;        /* with one or two to do */
+    DWORD flip, unused;                 /* 16 bytes: the address is one shift */
 } PLAN;
 static PLAN plans[64];
 
@@ -2189,7 +2189,10 @@ static void make_plans(void)
             p->fresh |= 1u << n;
             if (p->todo < 2) {
                 p->corner[p->todo] = (BYTE)i;
-                p->slot[p->todo] = (BYTE)n;
+                if (p->todo)
+                    p->slot2 = (BYTE)n;
+                else
+                    p->slot = (BYTE)n;
             }
             p->todo++;
         }
@@ -2209,7 +2212,11 @@ ALWAYS void mesh(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
     CORNER k[3];
 
     for (; n; n--, x += step) {
-        const PLAN *p = &plans[in_slot[x[0]] + in_slot[x[1]] * 4 + in_slot[x[2]] * 16];
+        DWORD i0 = x[0], i1 = x[1], i2 = x[2];
+        __asm__("" : "+r"(i0));             /* not as words: a prefix costs a clock */
+        __asm__("" : "+r"(i1));
+        __asm__("" : "+r"(i2));
+        const PLAN *p = &plans[in_slot[i0] + in_slot[i1] * 4 + in_slot[i2] * 16];
         DWORD todo = p->todo;
 
 #define VERTEX(s, i) \
@@ -2222,8 +2229,23 @@ ALWAYS void mesh(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
             in_slot[i] = (BYTE)(s + 1); \
             VERTEX(s, i) \
         }
+        if (todo == 1 && !fresh) {                  /* most triangles of a mesh: a copy for each slot */
+#define ONE(s) { \
+                DWORD new = 1u << s; \
+                TAKE(s, x[p->corner[0]]) \
+                o = corners(o, k, at[0], at[1], at[2], &new, p->flip, p->first, how); \
+                fresh = new; \
+                continue; \
+            }
+            if (p->slot == 0)
+                ONE(0)
+            if (p->slot == 1)
+                ONE(1)
+            ONE(2)
+#undef ONE
+        }
         if (todo == 1) {
-            TAKE(p->slot[0], x[p->corner[0]])
+            TAKE(p->slot, x[p->corner[0]])
         } else if (todo == 3) {
             if (n > 1 && x[step] == x[2] + 1) {         /* a list without shared vertices */
                 in_slot[in[0]] = in_slot[in[1]] = in_slot[in[2]] = 0;
@@ -2243,8 +2265,8 @@ ALWAYS void mesh(const BYTE *v, const WORD *x, DWORD n, int step, DWORD how)
             TAKE(2, x[2])
             p = &plans[0];
         } else if (todo == 2) {
-            TAKE(p->slot[0], x[p->corner[0]])
-            TAKE(p->slot[1], x[p->corner[1]])
+            TAKE(p->slot, x[p->corner[0]])
+            TAKE(p->slot2, x[p->corner[1]])
         } else if (todo)
             continue;
 #undef TAKE
