@@ -1182,7 +1182,11 @@ static void s_texgen(void)
 static void s_palette(void)
 {
     PFNGLCOLORTABLEEXTPROC ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
-    BYTE pal[256 * 3], t[16];
+    PFNGLGETCOLORTABLEEXTPROC GetTable = (PFNGLGETCOLORTABLEEXTPROC)wglGetProcAddress("glGetColorTableEXT");
+    PFNGLGETCOLORTABLEPARAMETERIVEXTPROC GetTableSize =
+        (PFNGLGETCOLORTABLEPARAMETERIVEXTPROC)wglGetProcAddress("glGetColorTableParameterivEXT");
+    BYTE pal[256 * 3], back[256 * 3], t[16];
+    GLint size = 0;
     GLuint n;
     if (!has("GL_EXT_paletted_texture") || !ColorTable) {
         say("%s: not offered", scene);
@@ -1206,6 +1210,14 @@ static void s_palette(void)
     ColorTable(GL_TEXTURE_2D, GL_RGB, 256, GL_RGB, GL_UNSIGNED_BYTE, pal);
     quad(70, 0, 134, 64, 0);
     see(78, 8, 0, 255, 255, "other colours"); see(8, 8, 0, 255, 0, "what was drawn before");
+    if (GetTable && GetTableSize) {
+        GetTableSize(GL_TEXTURE_2D, GL_COLOR_TABLE_WIDTH_EXT, &size);
+        is(size, 256, "the size of the palette");
+        ZeroMemory(back, sizeof back);
+        GetTable(GL_TEXTURE_2D, GL_RGB, GL_UNSIGNED_BYTE, back);
+        is(memcmp(back, pal, sizeof pal), 0, "the palette read back");
+    } else
+        is(0, 1, "glGetColorTableEXT is there");
     glDeleteTextures(1, &n);
     ERR(0);
 }

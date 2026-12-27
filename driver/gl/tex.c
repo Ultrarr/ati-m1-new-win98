@@ -1131,3 +1131,46 @@ API(void, ColorTableEXT)(GLenum target, GLenum internal, GLsizei n, GLenum forma
     drop(c);
     gc->dirty |= D_STATE;
 }
+
+/* the palette, and in *n its size */
+static const BYTE *palette_of(GLenum target, int *n)
+{
+    const TEX *t;
+    if (target == GL_SHARED_TEXTURE_PALETTE_EXT) {
+        *n = gc->npal;
+        return gc->pal[0];
+    }
+    if (!(t = bound(target)))
+        return NULL;
+    *n = t->npal;
+    return t->pal[0];
+}
+API(void, GetColorTableEXT)(GLenum target, GLenum format, GLenum type, GLvoid *data)
+{
+    int n;
+    const BYTE *p;
+    OUT_OF_PRIM();
+    if ((p = palette_of(target, &n)) && data)
+        pack_row(data, p, n, format, type);
+}
+API(void, GetColorTableParameterivEXT)(GLenum target, GLenum name, GLint *v)
+{
+    int n;
+    OUT_OF_PRIM();
+    if (!palette_of(target, &n))
+        return;
+    switch (name) {
+    case GL_COLOR_TABLE_FORMAT_EXT: *v = GL_RGBA; break;
+    case GL_COLOR_TABLE_WIDTH_EXT: *v = n; break;
+    case GL_COLOR_TABLE_RED_SIZE_EXT: case GL_COLOR_TABLE_GREEN_SIZE_EXT: case GL_COLOR_TABLE_BLUE_SIZE_EXT:
+    case GL_COLOR_TABLE_ALPHA_SIZE_EXT: *v = 8; break;
+    case GL_COLOR_TABLE_LUMINANCE_SIZE_EXT: case GL_COLOR_TABLE_INTENSITY_SIZE_EXT: *v = 0; break;
+    default: error(GL_INVALID_ENUM);
+    }
+}
+API(void, GetColorTableParameterfvEXT)(GLenum target, GLenum name, GLfloat *v)
+{
+    GLint i = 0;
+    gl_GetColorTableParameterivEXT(target, name, &i);
+    *v = (float)i;
+}
