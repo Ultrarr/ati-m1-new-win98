@@ -56,6 +56,8 @@ typedef struct {
 #define CAPS2_NONLOCALVIDMEM     0x200ul
 #define CAPS2_NONLOCALVIDMEMCAPS 0x400ul    /* blits from there have caps of their own: none */
 #define CAPS2_FLIPNOVSYNC        0x400000ul
+#define CAPS_CANBLTSYSMEM        0x80000000ul
+#define CAPS2_NOPAGELOCKREQUIRED 0x800ul
 #define SCAPS_LOCALVIDMEM        0x10000000ul
 #define SCAPS_NONLOCALVIDMEM     0x20000000ul
 
@@ -167,6 +169,13 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
+    /* From system memory alike, without stretching and keys (upload()). The
+     * CPU reads it before Blt returns: Windows 98 need not lock the pages for
+     * each copy, which made Unreal 3.5 times slower. */
+    h->info.ddCaps.dwCaps2       |= CAPS2_NOPAGELOCKREQUIRED;
+    h->info.ddCaps.dwCaps        |= CAPS_CANBLTSYSMEM;
+    h->info.ddCaps.dwSVBCaps      = DDCAPS_BLT;
+    SetRop( h->info.ddCaps.dwSVBRops, 0xCC );
     if( bytes > 1 ) {                               /* the chip's scaler has no palette */
         h->info.ddCaps.dwCaps  |= DDCAPS_BLTSTRETCH;
         h->info.ddCaps.dwFXCaps = FXCAPS_STRETCH;

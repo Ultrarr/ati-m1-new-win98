@@ -141,6 +141,7 @@ typedef struct {
 #define R_SCALE_HACC         0x7C8
 #define R_SCALE_XUV_INC      0x7D8      /* the same two for U and V, that two pixels share */
 #define R_SCALE_UV_HACC      0x7E0
+#define R_HOST_DATA0         0x600      /* to 0x63C */
 #define R_HOST_CNTL          0x640
 #define   HOST_BYTE_ALIGN    0x00000001ul
 #define R_BM_GUI_TABLE_CMD   0x64C

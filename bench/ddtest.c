@@ -1,8 +1,8 @@
 /* DDTEST.EXE - checks the DirectDraw driver against a software model.
  *
  * Fills, copies (also overlapping, and to another size) and copies with a source colour key, at
- * random places in two video memory surfaces, are repeated in system memory
- * and compared; then flips of three pages, their order and rate. Log:
+ * random places in two video memory surfaces, some from a third one in system
+ * memory, are repeated in system memory and compared; then flips of three pages, their order and rate. Log:
  * C:\DDTEST.LOG and port E9.
  *   /B 8|16|32  depth (16)    /N n   blits (3000)      /F n   flips (180)
  * Exit code: the number of failures.
@@ -18,8 +18,8 @@ enum { W = 640, H = 480, SW = 320, SH = 240, KEY = 0x25 };
 
 static FILE *f;
 static int bad, bpp = 16;
-static BYTE model[2][SH][SW * 4];
-static LPDIRECTDRAWSURFACE s[2];
+static BYTE model[3][SH][SW * 4];
+static LPDIRECTDRAWSURFACE s[3];                /* the third in system memory: only read */
 
 static void say(const char *fmt, ...)
 {
@@ -130,10 +130,10 @@ static int stretched(int to, int from, const RECT *d, const RECT *r, int keyed)
 
 static void blits(int count)
 {
-    int by = bpp / 8, done[5] = { 0 };
+    int by = bpp / 8, done[5] = { 0 }, up = 0;
     static BYTE tmp[SH][SW * 4];
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         DDSURFACEDESC d = { 0 };
         d.dwSize = sizeof d;
         if (!hr(IDirectDrawSurface_Lock(s[i], NULL, &d, DDLOCK_WAIT, NULL), "Lock"))
@@ -153,6 +153,10 @@ static void blits(int count)
         RECT rd = { x, y, x + w, y + h }, rs = { u, v, u + w, v + h };
         HRESULT r;
 
+        if ((op == 1 || op == 3) && !rnd(3)) {
+            from = 2;
+            up++;
+        }
         if (op == 4) {
             int keyed = rnd(2);
             rs.right = u + 1 + rnd(SW - u);
@@ -200,8 +204,8 @@ static void blits(int count)
         if ((n % 8 == 0 || n == count) && (!same(0, "after blit", n) || !same(1, "after blit", n)))
             return;
     }
-    say("blits equal to the model: %d fills, %d copies, %d in one surface, %d keyed, %d to another size",
-        done[0], done[1], done[2], done[3], done[4]);
+    say("blits equal to the model: %d fills, %d copies, %d in one surface, %d keyed, %d to another size, %d from system memory",
+        done[0], done[1], done[2], done[3], done[4], up);
 }
 
 static void flips(LPDIRECTDRAWSURFACE front, int count, DWORD how)
@@ -288,6 +292,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
             DDCOLORKEY key = { KEY, KEY };
             if (hr(IDirectDraw_CreateSurface(dd, &d, &s[0], NULL), "CreateSurface") &&
                 hr(IDirectDraw_CreateSurface(dd, &d, &s[1], NULL), "CreateSurface") &&
+                (d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY,
+                 hr(IDirectDraw_CreateSurface(dd, &d, &s[2], NULL), "CreateSurface in system memory")) &&
+                hr(IDirectDrawSurface_SetColorKey(s[2], DDCKEY_SRCBLT, &key), "SetColorKey") &&
                 hr(IDirectDrawSurface_SetColorKey(s[0], DDCKEY_SRCBLT, &key), "SetColorKey") &&
                 hr(IDirectDrawSurface_SetColorKey(s[1], DDCKEY_SRCBLT, &key), "SetColorKey"))
                 blits(count);
