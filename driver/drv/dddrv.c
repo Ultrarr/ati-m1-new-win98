@@ -57,7 +57,7 @@ typedef struct {
 #define CAPS2_NONLOCALVIDMEMCAPS 0x400ul    /* blits from there have caps of their own: none */
 #define CAPS2_FLIPNOVSYNC        0x400000ul
 #define CAPS_CANBLTSYSMEM        0x80000000ul
-#define CAPS2_NOPAGELOCKREQUIRED 0x040000ul
+#define CAPS2_NOPAGELOCKREQUIRED 0x800ul
 #define SCAPS_LOCALVIDMEM        0x10000000ul
 #define SCAPS_NONLOCALVIDMEM     0x20000000ul
 

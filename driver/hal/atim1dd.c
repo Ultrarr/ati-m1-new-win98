@@ -427,6 +427,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
             return NOTHANDLED;
         from = format_of(d->lpDDSrcSurface);
         if (d->lpDDSrcSurface->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) {
+            const BYTE *pixels;
             src = d->lpDDSrcSurface->lpGbl;
             if (d->dwFlags & DDBLT_KEYSRCOVERRIDE || yuv || yuv_format(from) || from->dwRGBBitCount != bytes * 8 ||
                 d->rSrc.right - d->rSrc.left != w || d->rSrc.bottom - d->rSrc.top != h)
@@ -439,10 +440,15 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
                 return HANDLED;
             }
             engine_take();
-            if (!upload(dst->fpVidMem, (DWORD)dst->lPitch, bytes, dx, dy, w, h,
-                        (const BYTE *)src->fpVidMem + d->rSrc.top * src->lPitch + d->rSrc.left * (LONG)bytes, src->lPitch)) {
+            pixels = (const BYTE *)src->fpVidMem + d->rSrc.top * src->lPitch + d->rSrc.left * (LONG)bytes;
+            if (!upload(dst->fpVidMem, (DWORD)dst->lPitch, bytes, dx, dy, w, h, pixels, src->lPitch)) {
+                /* Small levels and AGP memory. NOTHANDLED would not do:
+                 * Windows 98 gives up on a copy that the capabilities name. */
+                BYTE *at = (BYTE *)dst->fpVidMem + dy * dst->lPitch + dx * (int)bytes;
                 engine_wait();
-                return NOTHANDLED;
+                for (; h; h--, at += dst->lPitch, pixels += src->lPitch)
+                    memcpy(at, pixels, (DWORD)w * bytes);
+                return HANDLED;
             }
             submit();
             return HANDLED;
