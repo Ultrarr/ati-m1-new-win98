@@ -903,7 +903,17 @@ typedef struct {
     BOOL flip;                  /* stage 1's texture is its second argument */
     BOOL off;                   /* it is not quite what the stages say */
 } STEPS;
-typedef struct { STEPS colour, alpha; SURF *t[2]; } PLANS;
+typedef struct {
+    STEPS colour, alpha;
+    SURF *t[2];
+    int ckind, akind;           /* what light() makes of them, and the arguments that are colours */
+    DWORD carg, aarg;
+} PLANS;
+/* The last one, for the context `owner`: most changes of states leave the
+ * stages alone. Another texture on a stage that had one changes only t[]. */
+static PLANS now;
+static BOOL replan;
+static BYTE remap;              /* bits: stages with another texture */
 
 #define IS(arg, what) (((arg) & 15) == (what))
 
@@ -976,7 +986,6 @@ static void plan_one(const CONTEXT3D *c, SURF *const t[2], int from, STEPS *p)
 
 static void plan(const CONTEXT3D *c, PLANS *p)
 {
-    DWORD o;
     int k;
     p->t[0] = texture(c, 0);
     p->t[1] = texture(c, 1);
@@ -984,23 +993,22 @@ static void plan(const CONTEXT3D *c, PLANS *p)
     plan_one(c, p->t, D3DTSS_ALPHAOP, &p->alpha);
     if (p->colour.second != D3DTOP_DISABLE && !two_textures(p->colour.second))
         p->colour.second = D3DTOP_DISABLE;
-    k = kind(p->colour.op, p->colour.a1, p->colour.a2, &o);
+    k = p->ckind = kind(p->colour.op, p->colour.a1, p->colour.a2, &p->carg);
     if (k == VERTEX && p->colour.second == D3DTOP_DISABLE)
         p->colour.tex = p->alpha.tex;   /* only the alpha takes one */
+    p->akind = p->alpha.op == ALPHA_OLD ? VERTEX : kind(p->alpha.op, p->alpha.a1, p->alpha.a2, &p->aarg);
 }
 
 /* The first texture: SCALE_3D_CNTL's bits and the vertex colour's masks. */
 static DWORD light(const CONTEXT3D *c, const PLANS *p, const SURF *t, BOOL alpha_matters)
 {
-    DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca, aa, r = S3_TEXTURE, aop = p->alpha.op;
-    int col = kind(p->colour.op, p->colour.a1, p->colour.a2, &ca);
-    int al;
+    DWORD factor = c->rs[D3DRENDERSTATE_TEXTUREFACTOR], ca = p->carg, aa = p->aarg, r = S3_TEXTURE;
+    int col = p->ckind, al = p->akind;
 
-    if (aop == ALPHA_OLD) {
+    if (p->alpha.op == ALPHA_OLD) {
         al = t && t->alpha ? TEXEL : VERTEX;
         aa = D3DTA_DIFFUSE;
-    } else
-        al = kind(aop, p->alpha.a1, p->alpha.a2, &aa);
+    }
     if (p->colour.op == D3DTOP_DISABLE)
         t = NULL;
     argument(ca, factor, RGB_BITS);
@@ -1492,7 +1500,8 @@ static BOOL retexture(const CONTEXT3D *c)
     }
     set(SCALE3D, (held[SCALE3D] & ~(S3_NO_MIPS | S3_MIN(3))) |
                  levels(c->tss[0], t, (DWORD)(t->size - (t->levels - 1)), 0));
-    bound = t;
+    bound = now.t[0] = t;
+    remap = 0;
     return TRUE;
 }
 
@@ -1554,10 +1563,21 @@ static BOOL prepare(CONTEXT3D *c)
     BOOL blend, fog, atest;
     SURF *t, *t2 = NULL, *w = NULL, *w2 = NULL;
     static SURF cut;
-    PLANS p;
+#define p now
     int first;
 
-    plan(c, &p);
+    if (owner == c && !replan && remap)
+        for (int i = 0; i < 2; i++)
+            if (remap >> i & 1) {
+                t = texture(c, i);
+                if (!t != !p.t[i])
+                    replan = 1;
+                p.t[i] = t;
+            }
+    if (owner != c || replan)
+        plan(c, &p);
+    remap = 0;
+    replan = 0;
     make_chain(c, &p);
     first = p.colour.tex;
     t = p.t[first];
@@ -1576,8 +1596,10 @@ static BOOL prepare(CONTEXT3D *c)
         known = 0;
         moved = 1;
     }
-    if (moved && !prepare_target(c))
+    if (moved && !prepare_target(c)) {
+        owner = NULL;                   /* the plan may be another context's */
         return FALSE;
+    }
     owner = c;
     filling = 0;
     bound = NULL;
@@ -1707,6 +1729,7 @@ static BOOL prepare(CONTEXT3D *c)
     if (!vs.flat)
         set(SETUP, 0);
     return TRUE;
+#undef p
 }
 
 /* ---------------------------------------------------------- triangles */
@@ -2506,6 +2529,7 @@ static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
         break;
     }
     case D3DRENDERSTATE_TEXTUREMAPBLEND: {
+        replan = 1;
         static const struct { BYTE op; WORD alpha; } blend[9] = {
             { D3DTOP_MODULATE, ALPHA_OLD }, { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_MODULATE, ALPHA_OLD },
             { D3DTOP_BLENDTEXTUREALPHA, D3DTOP_SELECTARG2 }, { D3DTOP_MODULATE, D3DTOP_MODULATE },
@@ -2601,10 +2625,14 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth) {
         stale = STALE;
         moved = 1;
-    } else if (texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType)
+    } else if (texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE])
         stale = STALE;
     forget();                           /* other vertices at the same addresses */
-    fvf = d->dwVertexType;
+    if (fvf != d->dwVertexType) {
+        fvf = d->dwVertexType;
+        stale = STALE;
+        replan = 1;
+    }
     stride = size < sizeof corner[0] ? size : sizeof corner[0];
     if (!bm)
         m1->busy = 1;
@@ -2625,6 +2653,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     if (d->lpdwRStates)
                         d->lpdwRStates[s] = val;
                     if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
+                        remap |= 1;
                         if (c->tss[0][D3DTSS_TEXTUREMAP] != val && stale == FRESH)
                             stale = NEW_TEXTURE;
                     } else if (c->rs[s] != val || is_old_state(s))
@@ -2644,6 +2673,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     t[s->TSState] = s->dwValue;
                     if (s->TSState == D3DTSS_ADDRESS)
                         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
+                    if (s->TSState == D3DTSS_TEXTUREMAP)
+                        remap |= (BYTE)(1 << s->wStage);
+                    else if (s->TSState <= D3DTSS_ALPHAARG2)
+                        replan = 1;
                     if (s->wStage || s->TSState != D3DTSS_TEXTUREMAP)
                         stale = STALE;
                     else if (stale == FRESH)
