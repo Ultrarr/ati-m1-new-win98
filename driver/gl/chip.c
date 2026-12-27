@@ -621,6 +621,35 @@ void chip_wait(void)
     LEAVE();
 }
 
+/* wglSwapIntervalEXT(n): a frame stays for n refreshes. One that comes
+ * later than that is shown at once: waiting for the next blank would only
+ * make a slow game slower still. */
+static void wait_turn(WIN *w)
+{
+    static LONGLONG refresh;            /* the length of one in the mode that "mode" is for */
+    static DWORD mode;
+    DWORD m = MAKELONG(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    LONGLONG now;
+    if (mode != m) {
+        LONGLONG from;
+        mode = m;
+        IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        QueryPerformanceCounter((LARGE_INTEGER *)&from);
+        IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        QueryPerformanceCounter((LARGE_INTEGER *)&now);
+        refresh = now - from;
+        w->shown = now;
+        return;
+    }
+    QueryPerformanceCounter((LARGE_INTEGER *)&now);
+    if (now - w->shown < refresh * w->interval)
+        do {
+            IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+            QueryPerformanceCounter((LARGE_INTEGER *)&now);
+        } while (now - w->shown < refresh * w->interval - refresh / 2);
+    w->shown = now;
+}
+
 BOOL chip_swap(WIN *w)
 {
     RECT to, from = { 0, 0, w->w, w->h };
@@ -636,8 +665,7 @@ BOOL chip_swap(WIN *w)
     SetRect(&to, p.x, p.y, p.x + w->w, p.y + w->h);
     IDirectDrawClipper_SetHWnd(clipper, 0, w->wnd);
     if (w->interval > 0)
-        for (int i = 0; i < w->interval; i++)
-            IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        wait_turn(w);
     if (IsWindowVisible(w->wnd) && !IsIconic(w->wnd))
         hr = IDirectDrawSurface7_Blt(primary, &to, w->back, &from, DDBLT_WAIT, NULL);
     if (hr == DDERR_SURFACELOST)
@@ -696,17 +724,43 @@ static void stage_off(int stage)
     ts(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 }
 
+static GLenum shown_base[2];            /* what the stages were set for, */
+static int shown_n;                     /* and how many; -1: chip_rebind() cannot do it */
+
+BOOL chip_rebind(void)
+{
+    TEX *t[2];
+    if (shown_n < 1 || target != gc->win || !gc->win || !gc->win->back || lost)
+        return FALSE;
+    for (int i = 0; i < shown_n; i++) {
+        const UNIT *unit = &gc->s.tex.unit[chip.unit[i]];
+        TEX *x = unit->bound[gc->s.on[E_TEXTURE_2D + chip.unit[i] * E_UNIT]];
+        if (!look_at(x) || x->base != shown_base[i] || x->inverted || !surface_of(x))
+            return FALSE;
+        t[i] = x;
+    }
+    if (!t[0]->nsurface)                /* the second pushed it out */
+        return FALSE;
+    for (int i = 0; i < shown_n; i++) {
+        ts(i, D3DTSS_TEXTUREMAP, t[i]->handle);
+        wraps(i, t[i]);
+    }
+    return TRUE;
+}
+
 static void environments(void)
 {
     TEX *t[2] = { NULL, NULL };
     const UNIT *u[2];
-    int n = 0;
+    int n = 0, enabled = 0;
 
+    shown_n = -1;
     for (int i = 0; i < UNITS; i++) {
         const BYTE *on = gc->s.on + E_TEXTURE_1D + i * E_UNIT;
         const UNIT *unit = &gc->s.tex.unit[i];
         TEX *x = on[1] ? unit->bound[1] : on[0] ? unit->bound[0] : NULL;
         GLenum base;
+        enabled += x != NULL;
         if (!x || !look_at(x))
             continue;
         base = x->base;
@@ -832,6 +886,11 @@ static void environments(void)
     }
     if (n == 1)
         stage_off(1);
+    if (n == enabled && !chip.blend_env && !t[0]->inverted && (n == 1 || !t[1]->inverted)) {
+        shown_n = n;
+        for (int i = 0; i < n; i++)
+            shown_base[i] = t[i]->base;
+    }
 }
 
 void chip_flat(BOOL flat)

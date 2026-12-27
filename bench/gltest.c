@@ -1179,6 +1179,35 @@ static void s_texgen(void)
     glMatrixMode(GL_MODELVIEW);
     glDeleteTextures(1, &n);
 }
+/* nothing but glBindTexture between the pictures */
+static void s_binding(void)
+{
+    static const GLenum kind[6] = { GL_RGB, GL_RGBA, GL_LUMINANCE, GL_RGB, GL_ALPHA, GL_RGB };
+    static const BYTE texel[6][4] = { { 255, 0, 0 }, { 0, 255, 0, 255 }, { 128 }, { 0, 0, 255 }, { 255 }, { 255, 255, 0 } };
+    static const BYTE want[6][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 128, 128, 128 }, { 0, 0, 255 }, { 255, 255, 255 }, { 255, 255, 0 } };
+    BYTE t[16 * 4];
+    GLuint n[6];
+    glGenTextures(6, n);
+    for (int i = 0; i < 6; i++) {
+        int size = kind[i] == GL_RGB ? 3 : kind[i] == GL_RGBA ? 4 : 1;
+        for (int k = 0; k < 16 * size; k++)
+            t[k] = texel[i][k % size];
+        glBindTexture(GL_TEXTURE_2D, n[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i & 1 ? GL_LINEAR : GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)kind[i], 4, 4, 0, kind[i], GL_UNSIGNED_BYTE, t);
+    }
+    glEnable(GL_TEXTURE_2D);
+    for (int round = 0; round < 2; round++)
+        for (int i = 0; i < 6; i++) {
+            glBindTexture(GL_TEXTURE_2D, n[i]);
+            quad(i * 40, round * 40, i * 40 + 32, round * 40 + 32, 0);
+        }
+    for (int round = 0; round < 2; round++)
+        for (int i = 0; i < 6; i++)
+            see(i * 40 + 16, round * 40 + 16, want[i][0], want[i][1], want[i][2], "the texture bound last");
+    glDeleteTextures(6, n);
+    ERR(0);
+}
 static void s_palette(void)
 {
     PFNGLCOLORTABLEEXTPROC ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
@@ -1336,7 +1365,7 @@ static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "alpha", s_alpha }, { "environments", s_env }, { "texture", s_texture }, { "formats", s_formats }, { "multitexture", s_multi },
     { "perspective", s_perspective }, { "near plane", s_near }, { "light", s_light }, { "fog", s_fog }, { "clip planes", s_clip }, { "lines", s_lines },
     { "arrays", s_arrays }, { "lists", s_lists }, { "pixels", s_pixels }, { "states", s_state }, { "evaluators", s_eval },
-    { "selection", s_select }, { "texgen", s_texgen }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
+    { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
     { "masks", s_mask }, { "swap", s_swap } };
 
 static void save(int n)

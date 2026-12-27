@@ -176,6 +176,8 @@ typedef struct GC {
 #define D_VIEW    8                     /* viewport, scissor, depth range */
 #define D_LIGHT   16
 #define D_QUADS   32                    /* the chip has chip_quad_states() instead */
+#define D_BIND    64                    /* other textures, nothing else */
+#define D_DRAW    (D_STATE | D_QUADS | D_BIND)
 #define D_ALL     0xFFFFFFFF
 
 extern GC *contexts;
@@ -335,6 +337,7 @@ typedef struct WIN {
     struct IDirectDrawSurface7 *back, *z;
     DWORD context;                      /* the HAL's */
     int interval;                       /* of wglSwapIntervalEXT */
+    LONGLONG shown;                     /* when the last frame was, by QueryPerformanceCounter */
 } WIN;
 
 #define VB_SIZE 6144                    /* vertices */
@@ -359,6 +362,7 @@ WIN *chip_window(HWND wnd);             /* with surfaces of its present size */
 void chip_window_gone(WIN *w);
 void chip_target(void);                 /* gc->win may be another one or have other surfaces */
 void chip_states(void);                 /* gc's states to the chip's */
+BOOL chip_rebind(void);                 /* the same after nothing but glBindTexture; FALSE: chip_states() has to */
 void chip_flat(BOOL flat);
 void chip_flush(void);
 void chip_wait(void);
