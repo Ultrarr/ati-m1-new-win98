@@ -261,6 +261,7 @@ static void save_picture(int i, const void *args, int w, int h, GLenum format, G
     if (!(p = add(i, flags | DATA, args, size)))
         return;
     picture_layout(&gc->unpack, w, format, type, &pixel, &row, &skip);
+    p[-1] = 0;                          /* the pointer's place: see I_Bitmap in play() */
     tight = size / (DWORD)h;
     for (int y = 0; y < h; y++) {
         BYTE *to = (BYTE *)p + (DWORD)y * tight;
@@ -437,7 +438,11 @@ static void play(GLuint name)
     for (p = l->code, end = p + l->used; p < end; p += p[1]) {
         int i = (int)(p[0] & 0xFFFF);
         DWORD n = info[i].args;
-        if (p[0] & (DATA | PICTURE)) {
+        if (i == I_Bitmap && p[0] & DATA && gc->prim == OUTSIDE) {      /* a letter: the call remembers its glyph */
+            if (gc->s.cur.raster_valid)
+                draw_bitmap((int)p[2], (int)p[3], (const float *)(p + 4), (const BYTE *)(p + 9), (p[2] + 7) / 8, 0, (p[0] & LSB) != 0,
+                            (DWORD *)(p + 8));
+        } else if (p[0] & (DATA | PICTURE)) {
             DWORD a[16];
             CopyMemory(a, p + 2, n * 4);
             if (p[0] & DATA)

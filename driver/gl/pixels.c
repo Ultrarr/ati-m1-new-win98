@@ -200,6 +200,7 @@ API(void, DrawPixels)(GLsizei w, GLsizei h, GLenum format, GLenum type, const GL
 static TEX *atlas;
 static struct { DWORD a, b; WORD w, h; BYTE x, y, used; } glyphs[1024];
 static int shelf_x, shelf_y, shelf_h, nglyphs;
+static DWORD atlas_age = 1;             /* one more each time the atlas starts anew */
 
 static int glyph(int w, int h, const BYTE *p, DWORD row, int first, BOOL lsb)
 {
@@ -224,6 +225,7 @@ static int glyph(int w, int h, const BYTE *p, DWORD row, int first, BOOL lsb)
     if (shelf_y + h > TILE || nglyphs > 900) {
         chip_flush();
         ZeroMemory(glyphs, sizeof glyphs);
+        atlas_age++;
         shelf_x = shelf_y = shelf_h = nglyphs = 0;
         k = (int)(a >> 7 & 1023);
     }
@@ -251,34 +253,55 @@ static int glyph(int w, int h, const BYTE *p, DWORD row, int first, BOOL lsb)
     return k;
 }
 
-API(void, Bitmap)(GLsizei w, GLsizei h, GLfloat xo, GLfloat yo, GLfloat xm, GLfloat ym, const GLubyte *bits)
+/* known: where a display list keeps which glyph this is, or NULL */
+void draw_bitmap(int w, int h, const float *move, const BYTE *bits, DWORD row, int first, BOOL lsb, DWORD *known)
 {
     STATE *s = &gc->s;
-    DWORD pixel, row, skip, argb;
-    const float *c = s->cur.raster_color;
+    chip_target();
+    if (w && h && bits && gc->render == GL_RENDER && gc->win) {
+        static DWORD seen[4], packed;
+        const DWORD *c = (const DWORD *)s->cur.raster_color;
+        float x = (float)ifloor(s->cur.raster[0] - move[0]), y = (float)(gc->win->h - ifloor(s->cur.raster[1] - move[1]));
+        if ((!atlas && !(atlas = own_tex())) || !shape(atlas, F_1555))
+            FAIL(GL_OUT_OF_MEMORY);
+        if (c[0] != seen[0] || c[1] != seen[1] || c[2] != seen[2] || c[3] != seen[3]) {
+            CopyMemory(seen, c, sizeof seen);
+            packed = pack_argb(s->cur.raster_color[0], s->cur.raster_color[1], s->cur.raster_color[2], s->cur.raster_color[3]);
+        }
+        for (int ty = 0; ty < h; ty += TILE)
+            for (int tx = 0; tx < w; tx += TILE) {
+                int tw = w - tx < TILE ? w - tx : TILE, th = h - ty < TILE ? h - ty : TILE, g;
+                float s0, t0;
+                if (known && *known >> 10 == atlas_age)
+                    g = (int)(*known & 1023);
+                else {
+                    g = glyph(tw, th, bits + (DWORD)ty * row, row, first + tx, lsb);
+                    if (known && w <= TILE && h <= TILE)
+                        *known = atlas_age << 10 | (DWORD)g;
+                }
+                s0 = (float)glyphs[g].x * (1.0f / TILE);
+                t0 = (float)glyphs[g].y * (1.0f / TILE);
+                chip_quad_states(atlas, TRUE);
+                window_quad(x + (float)tx, y - (float)(ty + th), x + (float)(tx + tw), y - (float)ty, s->cur.raster[2],
+                            s->on[E_BLEND] || s->on[E_ALPHA_TEST] ? packed : packed | 0xFF000000,
+                            s0, t0 + (float)th * (1.0f / TILE), s0 + (float)tw * (1.0f / TILE), t0);
+            }
+    }
+    s->cur.raster[0] += move[2];
+    s->cur.raster[1] += move[3];
+}
+
+API(void, Bitmap)(GLsizei w, GLsizei h, GLfloat xo, GLfloat yo, GLfloat xm, GLfloat ym, const GLubyte *bits)
+{
+    float move[] = { xo, yo, xm, ym };
+    DWORD pixel, row, skip;
     OUT_OF_PRIM();
     if (w < 0 || h < 0)
         FAIL(GL_INVALID_VALUE);
-    if (!s->cur.raster_valid)
+    if (!gc->s.cur.raster_valid)
         return;
-    chip_target();
-    if (w && h && bits && gc->render == GL_RENDER && gc->win && picture_layout(&gc->unpack, w, GL_COLOR_INDEX, GL_BITMAP, &pixel, &row, &skip)) {
-        float x = (float)ifloor(s->cur.raster[0] - xo), y = (float)(gc->win->h - ifloor(s->cur.raster[1] - yo));
-        if ((!atlas && !(atlas = own_tex())) || !shape(atlas, F_1555))
-            FAIL(GL_OUT_OF_MEMORY);
-        argb = pack_argb(c[0], c[1], c[2], s->on[E_BLEND] || s->on[E_ALPHA_TEST] ? c[3] : 1);
-        for (int ty = 0; ty < h; ty += TILE)
-            for (int tx = 0; tx < w; tx += TILE) {
-                int tw = w - tx < TILE ? w - tx : TILE, th = h - ty < TILE ? h - ty : TILE;
-                int g = glyph(tw, th, bits + skip + (DWORD)ty * row, row, gc->unpack.skip_pixels + tx, gc->unpack.lsb);
-                float s0 = (float)glyphs[g].x / TILE, t0 = (float)glyphs[g].y / TILE;
-                chip_quad_states(atlas, TRUE);
-                window_quad(x + (float)tx, y - (float)(ty + th), x + (float)(tx + tw), y - (float)ty, s->cur.raster[2], argb,
-                            s0, t0 + (float)th / TILE, s0 + (float)tw / TILE, t0);
-            }
-    }
-    s->cur.raster[0] += xm;
-    s->cur.raster[1] += ym;
+    picture_layout(&gc->unpack, w, GL_COLOR_INDEX, GL_BITMAP, &pixel, &row, &skip);
+    draw_bitmap(w, h, move, bits ? bits + skip : NULL, row, gc->unpack.skip_pixels, gc->unpack.lsb, NULL);
 }
 
 /* ----------------------------------------------------------- reading */
