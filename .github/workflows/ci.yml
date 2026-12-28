@@ -48,6 +48,7 @@ jobs:
       - name: Driver
         if: hashFiles('driver/Makefile') != ''
         run: |
+          make -C driver check-palettes
           make -C driver
           python3 ci/checkdrv.py driver/build
 

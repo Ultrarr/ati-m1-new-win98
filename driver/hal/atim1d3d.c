@@ -201,63 +201,8 @@ static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGE
 static SURF surfs[PAGES][256];
 static DWORD tick;
 
-/* The palettes of textures, by the runtime's handles, as the chip has them:
- * 16 bits a colour and no alpha. Games give each texture its own, and its
- * copy in system memory too, so there are as many as surfaces above. Memory
- * that no program needs is never touched. */
-#define PALETTES 8192
-#define PALETTE_LISTS 1024
-static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, handle; WORD next; } palettes[PALETTES];
-static WORD palette_list[PALETTE_LISTS];        /* by the handle: the first, + 1; the others by next */
-static WORD colours_of[PALETTES][256];
-static BYTE slot_of[PALETTES];  /* where in the video memory its image is, + 1 */
-static int npalettes;           /* the used ones are below */
-static int palette_holes;       /* and so many unused ones */
-
-static void list_palettes(void)
-{
-    memset(palette_list, 0, sizeof palette_list);
-    palette_holes = 0;
-    for (int i = 0; i < npalettes; i++) {
-        WORD *first = &palette_list[palettes[i].handle % PALETTE_LISTS];
-        if (!palettes[i].dd) {
-            palette_holes++;
-            continue;
-        }
-        palettes[i].next = *first;
-        *first = (WORD)(i + 1);
-    }
-}
-
-static int palette(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
-{
-    static int victim;
-    WORD *first = &palette_list[handle % PALETTE_LISTS];
-    int n;
-    for (n = *first - 1; n >= 0; n = palettes[n].next - 1)
-        if (palettes[n].handle == handle && palettes[n].dd == dd && palettes[n].pid == pid)
-            return n;
-    if (palette_holes) {
-        for (n = 0; palettes[n].dd; n++)
-            ;
-        palette_holes--;
-    } else if (npalettes < PALETTES)
-        n = npalettes++;
-    else {
-        n = victim;
-        victim = (victim + 1) % PALETTES;
-        palettes[n].dd = NULL;
-        list_palettes();
-        palette_holes = 0;
-    }
-    palettes[n].dd = dd;
-    palettes[n].pid = pid;
-    palettes[n].handle = handle;
-    palettes[n].next = *first;
-    *first = (WORD)(n + 1);
-    slot_of[n] = 0;
-    return n;
-}
+static void invalidate_wide(int n);
+#include "m1pal.h"
 
 static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
 {
@@ -280,6 +225,10 @@ static SURF *add_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
     for (int i = 1; i < PAGES; i++)
         if (pages[i].used < pages[n].used)
             n = i;
+    if (pages[n].dd)
+        for (int i = 0; i < 256; i++)
+            if (surfs[n][i].palette)
+                bind_palette(&surfs[n][i].palette, 0);
     memset(surfs[n], 0, sizeof surfs[n]);
     pages[n].dd = dd;
     pages[n].pid = pid;
@@ -331,6 +280,8 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     const FORMAT *f = find_format(format_of(l));
     DWORD w = l->lpGbl->wWidth, h = l->lpGbl->wHeight, end = 0;
 
+    if (s->lcl != l)
+        bind_palette(&s->palette, 0);
     s->lcl = l;
     s->chip = s->levels = s->close = s->agp = s->chain[0] = s->chain[1] = 0;
     if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1))
@@ -641,6 +592,7 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
             if (pages[i].dd && pages[i].pid == pid)
                 for (int n = 0; n < 256; n++)
                     if (surfs[i][n].lcl == l) {
+                        bind_palette(&surfs[i][n].palette, 0);
                         surfs[i][n].lcl = NULL;
                         surfs[i][n].chip = 0;
                         owner = NULL;
@@ -665,12 +617,7 @@ static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
             pages[i].dd = NULL;
             pages[i].used = 0;
         }
-    for (int i = 0; i < npalettes; i++)
-        if (palettes[i].dd == d->pDDLcl && palettes[i].pid == pid)
-            palettes[i].dd = NULL;
-    while (npalettes && !palettes[npalettes - 1].dd)
-        npalettes--;
-    list_palettes();
+    drop_palettes(d->pDDLcl, pid);
     d->ddRVal = DD_OK;
     return HANDLED;
 }
@@ -722,8 +669,6 @@ void leave_3d(void)
  * nobody has to wait for the engine. These are the values of ATI's DirectX
  * 5 driver, as 86Box's doc/hardware/ati-ragepro-palettes.md gives them. */
 static DWORD target_widths, depth_place;        /* for the surfaces drawn to */
-static int loaded;              /* the palette in the chip, + 1 */
-static int slot_has[M1_MOST_PALETTES];       /* the palettes whose images are in the video memory, + 1 */
 static BYTE slot_read[M1_MOST_PALETTES];     /* the engine may still have to read it */
 static int next_slot;
 
@@ -733,15 +678,6 @@ void palettes_lost(void)
     loaded = 0;
     memset(slot_has, 0, sizeof slot_has);
     memset(slot_of, 0, sizeof slot_of);
-}
-
-static void palette_gone(int n)
-{
-    if (slot_of[n])
-        slot_has[slot_of[n] - 1] = 0;
-    slot_of[n] = 0;
-    if (loaded == n + 1)
-        loaded = 0;
 }
 
 static DWORD palette_image(int n)
@@ -1469,12 +1405,14 @@ static SURF *wide(const CONTEXT3D *c, SURF *t)
         chains[i].wide = TRUE;
     }
     n = &chains[i].copy;
+    src = t->agp ? shadow(t) : t;       /* the scaler reads no AGP memory */
+    if (!src || src->lw < 3) {
+        chains[i].old = 1;             /* no pixels were written to the copy */
+        return NULL;
+    }
     n->palette = t->palette;
     chains[i].old = 0;
     texels_changed = 1;
-    src = t->agp ? shadow(t) : t;       /* the scaler reads no AGP memory */
-    if (!src || src->lw < 3)
-        return NULL;
     if (in_3d)
         leave_3d();
     if (t->chip == CI8)
@@ -2739,12 +2677,17 @@ static BOOL is_old_state(DWORD s)
            s == D3DRENDERSTATE_MIPMAPLODBIAS;
 }
 
-static void new_colours(int n, DWORD first, DWORD count, const BYTE *rgbx)
+static void invalidate_wide(int n)
 {
-    palette_gone(n);
     for (int i = 0; i < CHAINS; i++)
         if (chains[i].of && chains[i].wide && chains[i].copy.palette == n + 1)
             chains[i].old = 1;
+}
+
+static void new_colours(int n, DWORD first, DWORD count, const BYTE *rgbx)
+{
+    palette_gone(n);
+    invalidate_wide(n);
     for (; count && first < 256; count--, first++, rgbx += 4)
         colours_of[n][first] = (WORD)(rgbx[0] >> 3 << 11 | rgbx[1] >> 2 << 5 | rgbx[2] >> 3);
 }
@@ -2901,7 +2844,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             for (i = 0; i < n; i++) {
                 const D3DHAL_DP2UPDATEPALETTE *s = (const D3DHAL_DP2UPDATEPALETTE *)q;
                 q = (const BYTE *)(s + 1);
-                new_colours(palette(c->dd, c->pid, s->dwPaletteHandle), s->wStartIndex, s->wNumEntries, q);
+                int index = palette(c->dd, c->pid, s->dwPaletteHandle);
+                if (index < 0)
+                    goto palettes_full;
+                new_colours(index, s->wStartIndex, s->wNumEntries, q);
                 q += s->wNumEntries * 4;
             }
             stale = STALE;
@@ -2910,8 +2856,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2SETPALETTE)) {
                 const D3DHAL_DP2SETPALETTE *s = (const D3DHAL_DP2SETPALETTE *)q;
                 SURF *t = find_surf(c->dd, c->pid, s->dwSurfaceHandle);
-                if (t)
-                    t->palette = s->dwPaletteHandle ? (WORD)(palette(c->dd, c->pid, s->dwPaletteHandle) + 1) : 0;
+                if (t && t->lcl && !set_palette(&t->palette, c->dd, c->pid, s->dwPaletteHandle))
+                    goto palettes_full;
             }
             stale = STALE;
             break;
@@ -3092,6 +3038,12 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         }
         p = q;
     }
+    return HANDLED;
+
+palettes_full:
+    stale = STALE;
+    d->dwErrorOffset = (DWORD)(p - start);
+    d->ddrval = DDERR_OUTOFMEMORY;
     return HANDLED;
 }
 
