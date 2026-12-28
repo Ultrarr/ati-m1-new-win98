@@ -595,6 +595,39 @@ static void s_p8_new_colours(void)      /* of a texture that has been drawn */
     new_palette(on->tex[TP8], 0);
 }
 static void s_p8_mips(void) { mips(TP8MIPS); }
+/* A game gives each of its textures a palette, and has many: these are more
+ * than the driver had room for once. All have the same texels. */
+#define CROWD 1500
+static HRESULT crowd(IDirectDrawSurface7 **t)
+{
+    for (int i = 0; i < CROWD; i++) {
+        DDSURFACEDESC2 d;
+        TRY(surface(DDSCAPS_TEXTURE | (on == &hw ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY), 0, 8, 8, &formats[4], 1, &t[i]));
+        ZeroMemory(&d, sizeof d);
+        d.dwSize = sizeof d;
+        TRY(IDirectDrawSurface7_Lock(t[i], NULL, &d, DDLOCK_WAIT, NULL));
+        for (DWORD y = 0; y < 8; y++)
+            for (DWORD x = 0; x < 8; x++)
+                ((BYTE *)d.lpSurface)[(LONG)y * d.lPitch + (LONG)x] = index_of(0, x, y);
+        TRY(IDirectDrawSurface7_Unlock(t[i], NULL));
+        TRY(new_palette(t[i], i));
+    }
+    return S_OK;
+}
+static void s_p8_crowd(void)
+{
+    static IDirectDrawSurface7 *t[CROWD];
+    ZeroMemory(t, sizeof t);
+    crowd(t);
+    for (int i = 0; i < CROWD + 512; i++) {     /* each once, then the last ones again */
+        IDirect3DDevice7_SetTexture(dev, 0, t[i < CROWD ? i : i - 512]);
+        quad((float)(i % 32 * 8), (float)(i / 32 % 16 * 8), 8, 8, .5f, WHITE, WHITE, NONE, NONE);
+    }
+    tex(0, -1);
+    for (int i = 0; i < CROWD; i++)
+        if (t[i])
+            IDirectDrawSurface7_Release(t[i]);
+}
 static void lit(int a, int b)           /* one modulated by another */
 {
     tex(0, a); tex(1, b);
@@ -736,7 +769,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_indexed, 14), S(s_mesh, 20), S(s_mesh_flat, 10), S(s_mesh_ccw, 14), S(s_mesh_cw, 14), S(s_mesh_mixed_flat, 10),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
     S(s_two_mips, 34), S(s_two_mips_new, 34),
-    S(s_p8, 16), S(s_p8_linear, 18), S(s_p8_keyed, 16), S(s_p8_palettes, 16), S(s_p8_new_colours, 16), S(s_p8_mips, 16),
+    S(s_p8, 16), S(s_p8_linear, 18), S(s_p8_keyed, 16), S(s_p8_palettes, 16), S(s_p8_new_colours, 16), S(s_p8_mips, 16), S(s_p8_crowd, 16),
     S(s_p8_light, 34), S(s_p8_two, 34), S(s_p8_second, 34), S(s_p8_mips_light, 34),
     S(s_bias_sharp, 16), S(s_bias_soft, 16),
     S(s_blend_saturate, 18), S(s_factor_alpha, 18), S(s_factor_alpha_back, 18), S(s_two_factor_alpha, 26), S(s_diffuse_alpha, 26),

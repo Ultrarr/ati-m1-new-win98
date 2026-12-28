@@ -202,30 +202,61 @@ static SURF surfs[PAGES][256];
 static DWORD tick;
 
 /* The palettes of textures, by the runtime's handles, as the chip has them:
- * 16 bits a colour and no alpha. Memory that no program needs is never
- * touched. */
-#define PALETTES 1024
-static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, handle; } palettes[PALETTES];
+ * 16 bits a colour and no alpha. Games give each texture its own, and its
+ * copy in system memory too, so there are as many as surfaces above. Memory
+ * that no program needs is never touched. */
+#define PALETTES 8192
+#define PALETTE_LISTS 1024
+static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, handle; WORD next; } palettes[PALETTES];
+static WORD palette_list[PALETTE_LISTS];        /* by the handle: the first, + 1; the others by next */
 static WORD colours_of[PALETTES][256];
 static BYTE slot_of[PALETTES];  /* where in the video memory its image is, + 1 */
 static int npalettes;           /* the used ones are below */
+static int palette_holes;       /* and so many unused ones */
+
+static void list_palettes(void)
+{
+    memset(palette_list, 0, sizeof palette_list);
+    palette_holes = 0;
+    for (int i = 0; i < npalettes; i++) {
+        WORD *first = &palette_list[palettes[i].handle % PALETTE_LISTS];
+        if (!palettes[i].dd) {
+            palette_holes++;
+            continue;
+        }
+        palettes[i].next = *first;
+        *first = (WORD)(i + 1);
+    }
+}
 
 static int palette(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
 {
-    int hole = -1;
-    for (int i = npalettes; i--;) {
-        if (palettes[i].handle == handle && palettes[i].dd == dd && palettes[i].pid == pid)
-            return i;
-        if (!palettes[i].dd)
-            hole = i;
+    static int victim;
+    WORD *first = &palette_list[handle % PALETTE_LISTS];
+    int n;
+    for (n = *first - 1; n >= 0; n = palettes[n].next - 1)
+        if (palettes[n].handle == handle && palettes[n].dd == dd && palettes[n].pid == pid)
+            return n;
+    if (palette_holes) {
+        for (n = 0; palettes[n].dd; n++)
+            ;
+        palette_holes--;
+    } else if (npalettes < PALETTES)
+        n = npalettes++;
+    else {
+        n = victim;
+        victim = (victim + 1) % PALETTES;
+        palettes[n].dd = NULL;
+        list_palettes();
+        palette_holes = 0;
     }
-    if (hole < 0)
-        hole = npalettes < PALETTES ? npalettes++ : 0;
-    palettes[hole].dd = dd;
-    palettes[hole].pid = pid;
-    palettes[hole].handle = handle;
-    slot_of[hole] = 0;
-    return hole;
+    palettes[n].dd = dd;
+    palettes[n].pid = pid;
+    palettes[n].handle = handle;
+    palettes[n].next = *first;
+    *first = (WORD)(n + 1);
+    slot_of[n] = 0;
+    return n;
 }
 
 static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
@@ -639,6 +670,7 @@ static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
             palettes[i].dd = NULL;
     while (npalettes && !palettes[npalettes - 1].dd)
         npalettes--;
+    list_palettes();
     d->ddRVal = DD_OK;
     return HANDLED;
 }
