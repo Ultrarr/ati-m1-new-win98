@@ -3,9 +3,10 @@
 the video overlay on a Rage XL, which has that of the Mobility.
 
   emutest.py --box DIR --image win98rw.img --runner RUNNER.EXE --out DIR
-             [--driver driver/build --bench bench]
+             [--driver driver/build --bench bench] [--only d3dtest d3bench] [--jobs N]
+  emutest.py --list
 
-With --driver, one machine for each card installs it from its INF, then each test runs on
+With --driver, one machine for each selected card installs it from its INF, then each test runs on
 its own copy of that disk, as many at a time as there are processors. Without it only the boot to
 the desktop is checked. Needs mtools and Pillow. Exit code 1: a test failed; the logs and
 a picture of each failed machine's screen stay in --out.
@@ -20,12 +21,11 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 F1 = 59                     # scan code
 DRIVER_FILES = ("atim1.drv", "atim1.vxd", "atim1dd.dll", "atim1gl.dll", "atim1.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE", "GLTEST.EXE", "DOSVGA.COM")
 # D3BENCH's pictures, the same as ATI's driver draws (docs/BENCH.md)
 PICTURES = {"tri ": "14f9fb10", "tri_tex_z": "dd039fb0", "small_draws": "dd039fb0",
             "texture_switch": "d31d7ee4", "state_switch": "77b2213b", "mesh": "efc2cab3", "texture_upload": "adea73ef"}
@@ -96,9 +96,15 @@ def mtool(*args, data=None):
 
 class Machine:
     def __init__(self, a, name, disk, card=PRO):
-        self.dir = (a.out / name).resolve()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir = a.out.resolve() / name
+        marker = self.dir / ".atim1-emutest"
+        if self.dir.exists():
+            # Never follow a scenario symlink or clear an unrelated directory.
+            if self.dir.is_symlink() or not marker.is_file() or self.dir in disk.resolve().parents:
+                raise FileExistsError(f"Choose another --out directory: {self.dir}")
+            shutil.rmtree(self.dir)
         self.dir.mkdir(parents=True)
+        marker.touch()
         self.name, self.box = name, a.box.resolve()
         self.disk = self.dir / "disk.img"
         subprocess.run(["cp", "--sparse=always", disk, self.disk], check=True)
@@ -234,13 +240,20 @@ def overlays(m):
     return ok
 
 
+def bench_files(lines):
+    """Root commands come from bench/. HALTEST is already on the image."""
+    programs = (PureWindowsPath(line.split()[0]) for line in lines)
+    return sorted({exe.name for exe in programs if exe.parent == PureWindowsPath("C:\\")})
+
+
 def test(a, base, name, lines, want, timeout):
-    m = Machine(a, name, base[name in ON_XL].disk, XL if name in ON_XL else PRO)
-    base = base[name in ON_XL]
+    card = card_for(name)
+    base = base[card]
+    m = Machine(a, name, base.disk, card)
     if (base.dir / "nvr").is_dir():
         shutil.copytree(base.dir / "nvr", m.dir / "nvr")
     if a.bench:
-        for f in BENCH_FILES:
+        for f in bench_files(lines):
             m.put(a.bench / f, f"/{f}")
     m.put(lines, "/RUN.CMD")
     ok = m.run("RUN done", timeout)
@@ -254,40 +267,59 @@ def test(a, base, name, lines, want, timeout):
     return name, ok, m
 
 
-def main():
-    p = argparse.ArgumentParser()
-    for o in ("box", "image", "runner", "out"):
-        p.add_argument("--" + o, type=Path, required=True)
-    for o in ("driver", "bench"):
-        p.add_argument("--" + o, type=Path)
-    a = p.parse_args()
+TESTS = [
+    ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 8000"], ["DDTEST: PASS, 16 bpp"], 240),
+    ("ddtest8", [r"C:\DDTEST.EXE /B 8 /N 3000"], ["DDTEST: PASS, 8 bpp"], 240),
+    ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 240),
+    ("gditest8", [r"C:\GDITEST.EXE /B 8 /N 3000 /T 0"], ["8 bpp", "GDITEST: PASS"], 240),
+    ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 240),
+    ("gdibitmap8", [r"C:\GDITEST.EXE /B 8 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
+    ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
+    ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 2000 /T 0"], ["32 bpp", "GDITEST: PASS"], 240),
+    ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
+    ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
+    ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
+    ("gltest16", [r"C:\GLTEST.EXE /B 16"], ["ATIM1GL", "16 bpp", "GLTEST: PASS"], 240),
+    ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM1GL", "32 bpp", "GLTEST: PASS"], 240),
+    ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
+    ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
+    ("dosvga", [r"C:\DOSVGA.COM", r"C:\DOSVGA.COM /F", r"C:\DOSVGA.COM", r"C:\DDTEST.EXE /B 16 /N 500"],
+     ["DOSVGA: PASS", "DDTEST: PASS"], 180),
+    ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
+]
 
-    base = [install(a), install(a, XL)] if a.driver else [install(a)]
-    if a.driver:
-        tests = [
-            ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 8000"], ["DDTEST: PASS, 16 bpp"], 240),
-            ("ddtest8", [r"C:\DDTEST.EXE /B 8 /N 3000"], ["DDTEST: PASS, 8 bpp"], 240),
-            ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 240),
-            ("gditest8", [r"C:\GDITEST.EXE /B 8 /N 3000 /T 0"], ["8 bpp", "GDITEST: PASS"], 240),
-            ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 240),
-            ("gdibitmap8", [r"C:\GDITEST.EXE /B 8 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
-            ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 240),
-            ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 2000 /T 0"], ["32 bpp", "GDITEST: PASS"], 240),
-            ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
-            ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
-            ("d3bench", [r"C:\D3BENCH.EXE /E /F 10"], ["D3BENCH: done, 0 failed"], 420),
-            ("gltest16", [r"C:\GLTEST.EXE /B 16"], ["ATIM1GL", "16 bpp", "GLTEST: PASS"], 240),
-            ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM1GL", "32 bpp", "GLTEST: PASS"], 240),
-            ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
-            ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
-            ("dosvga", [r"C:\DOSVGA.COM", r"C:\DOSVGA.COM /F", r"C:\DOSVGA.COM", r"C:\DDTEST.EXE /B 16 /N 500"],
-             ["DOSVGA: PASS", "DDTEST: PASS"], 180),
-            ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 420),
-        ]
-    else:
-        tests = [("desktop", [], ["RUN start"], 120)]
+
+def card_for(name):
+    return XL if name in ON_XL else PRO
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Test ATIM1 in 86Box on win98rw.")
+    p.add_argument("--list", action="store_true", help="list driver scenarios and exit")
+    p.add_argument("--only", nargs="+", choices=[t[0] for t in TESTS], help="run selected driver scenarios")
+    p.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="maximum concurrent test machines")
+    for o in ("box", "image", "runner", "out", "driver", "bench"):
+        p.add_argument("--" + o, type=Path)
+    a = p.parse_args(argv)
+    if a.list:
+        for name, lines, _, _ in TESTS:
+            print(f"{name:14} {card_for(name):20} {' / '.join(lines)}")
+        return 0
+    for o in ("box", "image", "runner", "out"):
+        if not getattr(a, o):
+            p.error(f"--{o} is required")
+    if a.jobs < 1:
+        p.error("--jobs must be positive")
+    if a.only and not a.driver:
+        p.error("--only requires --driver")
+
+    tests = TESTS if a.driver else [("desktop", [], ["RUN start"], 120)]
+    if a.only:
+        tests = [t for t in tests if t[0] in a.only]
+    cards = dict.fromkeys(card_for(t[0]) for t in tests)
+    base = {card: install(a, card) for card in cards}
     failed = 0
-    with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(min(len(tests), a.jobs)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
@@ -295,7 +327,7 @@ def main():
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()
-    for m in base:
+    for m in base.values():
         m.disk.unlink()
     return failed > 0
 

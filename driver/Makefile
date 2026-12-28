@@ -5,6 +5,7 @@ V    = ../reference/vmdisp9x
 B    = build
 MCC  = i686-w64-mingw32-gcc
 HOST = gcc
+FIXLINK = $(B)/fixlink$(if $(filter Windows_NT,$(OS)),.exe)
 
 INC16 = -I. -Idrv -I$(V) -I$(V)/ddk -I$(WATCOM)/h/win -I$(WATCOM)/h
 C16   = wcc -q -wx -s -zu -zls -5 -ox -zW -wcd=303 $(INC16)
@@ -32,28 +33,28 @@ $(B)/%.bin: $(V)/res/%.c | $(B)
 	wlink op quiet disable 1014, 1023 name $@ sys dos output raw file $(B)/r_$*.obj
 $(B)/atim1.res: drv/atim1.rc $(B)/config.bin $(B)/colortab.bin $(B)/fonts.bin $(B)/fonts120.bin
 	wrc -q -r -ad -bt=windows -fo=$@ -I$(B) -I$(WATCOM)/h/win -I$(WATCOM)/h $<
-$(B)/dibeng.lib: $(V)/ddk/dibeng.lbc
+$(B)/dibeng.lib: $(V)/ddk/dibeng.lbc | $(B)
 	wlib -b -q -n -fo -ii @$< $@
-$(B)/fixlink: $(V)/fixlink/fixlink.c | $(B)
+$(FIXLINK): $(V)/fixlink/fixlink.c | $(B)
 	$(HOST) -w -o $@ $<
-$(B)/atim1.drv: $(OBJ) $(B)/dibeng.lib $(B)/atim1.res $(B)/fixlink drv/atim1.lnk
+$(B)/atim1.drv: $(OBJ) $(B)/dibeng.lib $(B)/atim1.res $(FIXLINK) drv/atim1.lnk
 	cd $(B) && wlink op quiet, start=DriverInit_ disable 2055 @../drv/atim1.lnk
 	wrc -q $(B)/atim1.res $@
-	$(B)/fixlink -40 $@
+	$(FIXLINK) -40 $@
 
 $(B)/atim1vxd.obj: vxd/atim1vxd.c vxd/dosports.h m1info.h | $(B)
 	$(C32) -fo=$@ $<
 $(B)/vxd_lib.obj: $(V)/vxd_lib.c | $(B)
 	$(C32) -fo=$@ $<
-$(B)/atim1.vxd: $(B)/atim1vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim1vxd.lnk
+$(B)/atim1.vxd: $(B)/atim1vxd.obj $(B)/vxd_lib.obj $(FIXLINK) vxd/atim1vxd.lnk
 	cd $(B) && wlink op quiet @../vxd/atim1vxd.lnk
-	$(B)/fixlink -vxd32 $@
+	$(FIXLINK) -vxd32 $@
 
-$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/m1hal.h hal/m1pal.h hal/atim1dd.def hal/ddraw.def m1glhal.h m1info.h $(B)/fixlink
+$(B)/atim1dd.dll: hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/m1hal.h hal/m1pal.h hal/atim1dd.def hal/ddraw.def m1glhal.h m1info.h $(FIXLINK)
 	i686-w64-mingw32-dlltool -k -d hal/ddraw.def -l $(B)/libheap.a
 	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim1dd.c hal/atim1bm.c hal/atim1d3d.c hal/atim1ov.c hal/atim1dd.def $(B)/libheap.a -lkernel32 -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
-	$(B)/fixlink -shared $@
+	$(FIXLINK) -shared $@
 
 GLC = $(addprefix gl/,main.c state.c vertex.c tex.c pixels.c list.c eval.c chip.c)
 $(B)/atim1gl.dll: $(GLC) $(wildcard gl/*.h) gl/atim1gl.def gl/kernel32.def m1glhal.h | $(B)

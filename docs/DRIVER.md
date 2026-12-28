@@ -28,13 +28,15 @@
 ## Сборка
 
     git submodule update --init --recursive reference/vmdisp9x
-    make -C driver
+    make doctor
+    make driver
 
 Нужны Open Watcom 2 (переменная `WATCOM`, `wcc`, `wcc386`, `wasm`, `wlink`,
 `wlib`, `wrc` в `PATH`), MinGW-w64 для i686 и обычный `gcc`. Результат в
-`driver/build/`: пять файлов для установки. `make -C bench` и
-`python3 ci/package.py atim1.zip` собирают архив для ноутбука: драйвер, проверки и
+`driver/build/`: пять файлов для установки. `make package` собирает также тесты и
+архив для ноутбука `out/atim1.zip`. Внутри драйвер, проверки и
 инструкция с откатом (`package/README.txt`). CI кладёт его в артефакт `atim1`.
+[Настройка сборки под Windows и Linux](CI.md#запуск-у-себя).
 
 Проверено с Open Watcom `9b2d603`, собранным из исходников на Linux.
 

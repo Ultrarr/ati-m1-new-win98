@@ -1,0 +1,5 @@
+# Scripts and patches may be checked out on Windows and run in Linux.
+*.sh text eol=lf
+ci/versions.env text eol=lf
+ci/*.patch text eol=lf
+driver/atim1.inf text eol=lf

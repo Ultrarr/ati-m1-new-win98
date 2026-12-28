@@ -8,6 +8,11 @@ on:
     branches: [claude/ati-m1-win98-driver-mkbn38]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: '86Box scenarios separated by spaces, e.g. d3dtest d3bench. Empty runs all.'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -47,17 +52,12 @@ jobs:
 
       - name: Driver
         if: hashFiles('driver/Makefile') != ''
-        run: |
-          make -C driver check-palettes
-          make -C driver
-          python3 ci/checkdrv.py driver/build
+        run: make check driver
 
       - name: Test programs
         run: |
-          mkdir out
-          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c bench/start.c
-          if [ -f bench/Makefile ]; then make -C bench; cp bench/*.EXE bench/*.COM out/; fi
+          make runner
+          if [ -f bench/Makefile ]; then make bench; cp bench/*.EXE bench/*.COM out/; fi
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
           if [ -d driver/build ]; then
@@ -104,9 +104,16 @@ jobs:
 
       - name: Run on win98rw
         shell: bash
+        env:
+          SELECTED: ${{ inputs.tests }}
         run: |
           args=(--box box --image win98rw.img --runner built/RUNNER.EXE --out logs)
           if [ -d built/driver ]; then args+=(--driver built/driver --bench built); fi
+          if [[ -n "$SELECTED" ]]; then
+            [[ "$SELECTED" =~ ^[a-z0-9_[:blank:]]+$ ]] || { echo "Invalid test names"; exit 2; }
+            read -ra names <<< "$SELECTED"
+            args+=(--only "${names[@]}")
+          fi
           python3 -u ci/emutest.py "${args[@]}" | tee result.txt
 
       - name: Summary

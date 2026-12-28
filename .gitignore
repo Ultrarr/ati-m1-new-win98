@@ -14,6 +14,7 @@ bench/OVTEST.EXE
 bench/GLTEST.EXE
 bench/GLBENCH.EXE
 /driver/build/
+/out/
 bench/bxgart/PCIMP.PCI
 bench/bxgart/libpcidll.a
 bench/*.COM
