@@ -508,7 +508,7 @@ static DWORD surface_of(TEX *t)
             break;
         }
     if (t->format == F_P8) {
-        BOOL shared = gc->s.on[E_SHARED_PALETTE];
+        BOOL shared = shared_palette(t);
         DWORD id = shared ? gc->pal_id : t->pal_id;
         if (t->pal_shown != id) {
             D3DHAL_DP2SETPALETTE *s;

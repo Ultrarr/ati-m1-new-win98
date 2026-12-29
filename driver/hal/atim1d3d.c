@@ -3054,7 +3054,19 @@ palettes_full:
 
 static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 {
-    DWORD r = draw(d);
+    WORD had, single;
+    DWORD r;
+    /* A program can have the FPU at any precision, those of OpenGL at the
+     * highest. SNAP rounds a sum to quarters of a pixel only at the lowest;
+     * else the area is that of other corners than the chip has, and the
+     * texture is bent in thin triangles. Divisions are faster so, too. */
+    __asm__ volatile("fnstcw %0" : "=m"(had));
+    single = had & ~0x300;
+    if (single != had)
+        __asm__ volatile("fldcw %0" : : "m"(single));
+    r = draw(d);
+    if (single != had)
+        __asm__ volatile("fldcw %0" : : "m"(had));
     submit();
     return r;
 }

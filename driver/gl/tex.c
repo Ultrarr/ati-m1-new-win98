@@ -297,7 +297,7 @@ void from_format(int format, BYTE *c, const BYTE *from, int n, const TEX *t)
         case F_4444: c[0] = (BYTE)((*w >> 8 & 15) * 17); c[1] = (BYTE)((*w >> 4 & 15) * 17); c[2] = (BYTE)((*w & 15) * 17);
             c[3] = (BYTE)((*w >> 12) * 17); w++; break;
         case F_8888: c[0] = (BYTE)(*d >> 16); c[1] = (BYTE)(*d >> 8); c[2] = (BYTE)*d; c[3] = (BYTE)(*d >> 24); d++; break;
-        case F_P8: CopyMemory(c, (gc->s.on[E_SHARED_PALETTE] ? gc->pal : t->pal)[*from++], 4); break;
+        case F_P8: CopyMemory(c, (shared_palette(t) ? gc->pal : t->pal)[*from++], 4); break;
         }
 }
 
