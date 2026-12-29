@@ -281,6 +281,8 @@ typedef struct TEX {
     BYTE complete;
     BYTE inverted, want_inverted;       /* bits: its red, green, blue is 1 - what was given: for GL_BLEND */
     BYTE pal[256][4]; int npal;
+    BYTE direct;                        /* P8 whose surface has the colours themselves, 5-6-5 */
+    BYTE pal_changes;                   /* how often they had to be made anew; MOST_CHANGES: stay with P8 */
     DWORD pal_id, pal_shown;            /* a new number for each change; the one the chip has */
     /* in the video memory (chip.c) */
     struct IDirectDrawSurface7 *surface[LEVELS];
@@ -288,6 +290,9 @@ typedef struct TEX {
     DWORD handle, used, palette;
     struct TEX *older, *newer;          /* those with surfaces */
 } TEX;
+/* where a texture's colours are from. Half-Life loads the shared palette and
+ * never enables it: textures without one of their own get it all the same. */
+static inline BOOL shared_palette(const TEX *t) { return gc->s.on[E_SHARED_PALETTE] || (!t->npal && gc->npal); }
 
 struct LISTS {
     int refs;

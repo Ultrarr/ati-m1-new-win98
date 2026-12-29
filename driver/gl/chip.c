@@ -358,6 +358,8 @@ static IDirectDrawSurface7 *plain_surface(int w, int h, DWORD caps)
     return SUCCEEDED(IDirectDraw7_CreateSurface(dd, &d, &s, NULL)) ? s : NULL;
 }
 
+#define MOST_CHANGES 4
+
 /* the texture not used for the longest time, unless the commands that wait need it */
 static BOOL evict(void)
 {
@@ -365,6 +367,8 @@ static BOOL evict(void)
         return FALSE;
     chip_flush();
     chip_wait();
+    if (oldest->direct)                 /* half of it is enough */
+        oldest->pal_changes = MOST_CHANGES;
     chip_drop(oldest);
     return TRUE;
 }
@@ -412,6 +416,7 @@ static BOOL create_texture(TEX *t, int levels)
     static const struct { DWORD bits, a, r, g, b; } f[] = {
         { 0, 0, 0, 0, 0 }, { 16, 0, 0xF800, 0x7E0, 0x1F }, { 16, 0x8000, 0x7C00, 0x3E0, 0x1F },
         { 16, 0xF000, 0xF00, 0xF0, 0xF }, { 32, 0xFF000000, 0xFF0000, 0xFF00, 0xFF }, { 8, 0, 0, 0, 0 } };
+    const int format = t->direct ? F_565 : t->format;
     DDSURFACEDESC2 d;
     IDirectDrawSurface7 *s = NULL;
 
@@ -427,13 +432,13 @@ static BOOL create_texture(TEX *t, int levels)
         d.ddsCaps.dwCaps |= DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
     }
     d.ddpfPixelFormat.dwSize = sizeof d.ddpfPixelFormat;
-    d.ddpfPixelFormat.dwFlags = DDPF_RGB | (f[t->format].a ? DDPF_ALPHAPIXELS : 0) |
-                                (t->format == F_P8 ? DDPF_PALETTEINDEXED8 : 0);
-    d.ddpfPixelFormat.dwRGBBitCount = f[t->format].bits;
-    d.ddpfPixelFormat.dwRBitMask = f[t->format].r;
-    d.ddpfPixelFormat.dwGBitMask = f[t->format].g;
-    d.ddpfPixelFormat.dwBBitMask = f[t->format].b;
-    d.ddpfPixelFormat.dwRGBAlphaBitMask = f[t->format].a;
+    d.ddpfPixelFormat.dwFlags = DDPF_RGB | (f[format].a ? DDPF_ALPHAPIXELS : 0) |
+                                (format == F_P8 ? DDPF_PALETTEINDEXED8 : 0);
+    d.ddpfPixelFormat.dwRGBBitCount = f[format].bits;
+    d.ddpfPixelFormat.dwRBitMask = f[format].r;
+    d.ddpfPixelFormat.dwGBitMask = f[format].g;
+    d.ddpfPixelFormat.dwBBitMask = f[format].b;
+    d.ddpfPixelFormat.dwRGBAlphaBitMask = f[format].a;
     for (;;) {
         HRESULT hr = IDirectDraw7_CreateSurface(dd, &d, &s, NULL);
         if (SUCCEEDED(hr))
@@ -453,7 +458,8 @@ static BOOL create_texture(TEX *t, int levels)
     }
     t->handle = introduce(t->surface[0]);
     join_queue(t);
-    t->pal_shown = 0;
+    if (!t->direct)
+        t->pal_shown = 0;
     for (int i = 0; i < t->nsurface; i++) {
         t->level[i].dirty = 1;
         t->level[i].y0 = 0;
@@ -465,7 +471,10 @@ static BOOL create_texture(TEX *t, int levels)
 /* the rows that changed */
 void chip_upload(TEX *t)
 {
+    WORD colours[256];
     chip_flush();                       /* what waits is to be drawn with the old ones */
+    if (t->direct)
+        to_format(F_565, (BYTE *)colours, (shared_palette(t) ? gc->pal : t->pal)[0], 256);
     for (int i = 0; i < t->nsurface; i++) {
         LEVEL *l = &t->level[i];
         DDSURFACEDESC2 d;
@@ -480,7 +489,10 @@ void chip_upload(TEX *t)
         for (int y = l->y0; y < l->y1; y++) {
             const DWORD *from = (const DWORD *)(l->data + (DWORD)y * row);
             DWORD *to = (DWORD *)((BYTE *)d.lpSurface + y * d.lPitch);
-            if (row < 4)
+            if (t->direct)
+                for (int x = 0; x < l->w; x++)
+                    ((WORD *)to)[x] = colours[((const BYTE *)from)[x]];
+            else if (row < 4)
                 CopyMemory(to, from, row);
             else
                 for (DWORD n = row / 4; n; n--)
@@ -488,6 +500,51 @@ void chip_upload(TEX *t)
         }
         IDirectDrawSurface7_Unlock(t->surface[i], NULL);
         l->dirty = 0;
+    }
+}
+
+/* The colours are by their number and not by the texture: several textures
+ * with the same ones then need no new palette in the chip. */
+#define PALETTES 1024
+#define PALETTE_HANDLES 0x20000
+static DWORD palette_has[PALETTES];     /* the number of the colours that the driver has there */
+
+/* The chip has one palette. Where each texture has its own, as in Half-Life,
+ * loading it over and over costs more time than drawing; such textures get
+ * their colours when they are loaded. They look the same: the chip's palette
+ * is 5-6-5 too. With one palette for all (Quake II), with one that changes
+ * all the time, or when memory is short, they stay as they are. */
+#define MANY_PALETTES 64
+
+static void choose_direct(TEX *t)
+{
+    static DWORD last;
+    static int switches;                /* from one palette to another */
+    const DWORD id = shared_palette(t) ? gc->pal_id : t->pal_id;
+    BOOL direct;
+
+    if (t->format != F_P8) {            /* it was, before the program gave another picture */
+        chip_drop(t);
+        t->direct = 0;
+        return;
+    }
+    if (id != last && switches < MANY_PALETTES)
+        switches++;
+    last = id;
+    if (t->direct && t->nsurface && t->pal_shown != id && t->pal_changes < MOST_CHANGES)
+        t->pal_changes++;
+    direct = switches == MANY_PALETTES && t->pal_changes < MOST_CHANGES;
+    if (direct != t->direct) {
+        chip_drop(t);
+        t->direct = (BYTE)direct;
+    }
+    if (direct && t->pal_shown != id) {
+        t->pal_shown = id;
+        for (int i = 0; i < t->nsurface; i++) {
+            t->level[i].dirty = 1;
+            t->level[i].y0 = 0;
+            t->level[i].y1 = t->level[i].h;
+        }
     }
 }
 
@@ -500,6 +557,8 @@ static DWORD surface_of(TEX *t)
             levels++;
     if (t->nsurface && t->nsurface < levels)
         chip_drop(t);
+    if (t->format == F_P8 || t->direct)
+        choose_direct(t);
     if (!t->nsurface && !create_texture(t, levels))
         return 0;
     for (int i = 0; i < t->nsurface; i++)
@@ -507,20 +566,24 @@ static DWORD surface_of(TEX *t)
             chip_upload(t);
             break;
         }
-    if (t->format == F_P8) {
-        BOOL shared = gc->s.on[E_SHARED_PALETTE];
+    if (t->format == F_P8 && !t->direct) {
+        BOOL shared = shared_palette(t);
         DWORD id = shared ? gc->pal_id : t->pal_id;
-        if (t->pal_shown != id) {
-            D3DHAL_DP2SETPALETTE *s;
+        DWORD *has = &palette_has[id % PALETTES];
+        if (*has != id) {
             D3DHAL_DP2UPDATEPALETTE *u = command(D3DDP2OP_UPDATEPALETTE, 1, sizeof *u + 1024);
-            t->pal_shown = id;
-            u->dwPaletteHandle = t->handle;     /* each texture has its own */
+            *has = id;
+            u->dwPaletteHandle = PALETTE_HANDLES + id % PALETTES;
             u->wStartIndex = 0;
             u->wNumEntries = 256;
             CopyMemory(u + 1, shared ? gc->pal : t->pal, 1024);
-            s = command(D3DDP2OP_SETPALETTE, 1, sizeof *s);
-            s->dwPaletteHandle = s->dwSurfaceHandle = t->handle;
+        }
+        if (t->pal_shown != id) {
+            D3DHAL_DP2SETPALETTE *s = command(D3DDP2OP_SETPALETTE, 1, sizeof *s);
+            t->pal_shown = id;
+            s->dwPaletteHandle = PALETTE_HANDLES + id % PALETTES;
             s->dwPaletteFlags = 0;
+            s->dwSurfaceHandle = t->handle;
         }
     }
     if (t->used != moment) {
@@ -1284,6 +1347,7 @@ void chip_end(void)
         IDirectDrawSurface7_Release(primary);
     if (dd)
         IDirectDraw7_Release(dd);
+    ZeroMemory(palette_has, sizeof palette_has);
     clipper = NULL;
     primary = NULL;
     dd = NULL;
