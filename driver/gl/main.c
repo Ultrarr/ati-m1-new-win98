@@ -280,9 +280,11 @@ API(const GLubyte *, GetString)(GLenum name)
     case GL_VERSION: return (const GLubyte *)"1.1.0";
     case GL_EXTENSIONS:
         /* Not GL_SGIS_multitexture, as with ATI: with it Half-Life leaves out
-         * the doubling of its light maps. Its functions are there. */
+         * the doubling of its light maps. Not GL_EXT_point_parameters either: with it
+         * Quake II draws its sparks as squares. The chip has no points, so a
+         * textured triangle costs no more. The functions of both are there. */
         return (const GLubyte *)"GL_ARB_multitexture GL_EXT_abgr GL_EXT_bgra GL_EXT_compiled_vertex_array GL_EXT_copy_texture "
-                                "GL_EXT_draw_range_elements GL_EXT_packed_pixels GL_EXT_paletted_texture GL_EXT_point_parameters "
+                                "GL_EXT_draw_range_elements GL_EXT_packed_pixels GL_EXT_paletted_texture "
                                 "GL_EXT_rescale_normal GL_EXT_separate_specular_color GL_EXT_shared_texture_palette GL_EXT_subtexture "
                                 "GL_EXT_texture GL_EXT_texture_edge_clamp GL_EXT_texture_env_add GL_ARB_texture_env_add "
                                 "GL_EXT_texture_lod_bias GL_EXT_texture_object GL_EXT_vertex_array "
