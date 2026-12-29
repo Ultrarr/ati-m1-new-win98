@@ -27,7 +27,7 @@ Pro PCI, 8 МБ) и запускает каждый тест на своей к�
 | `d3dtest` | `D3DTEST`: 95 проверок Direct3D против программного устройства win98rw, включая `p8_crowd` с 1500 палитрами |
 | `d3dold` | `D3DOLD`: 14 сцен через вызовы DirectX 5 и те же 14 через DirectX 3 |
 | `d3bench` | `D3BENCH /E /F 10`: картинки в DirectX 6, 7 и 8 те же, что у штатного драйвера |
-| `gltest16`, `gltest32` | `GLTEST`: 1384 проверки точек OpenGL через `atim1gl.dll` |
+| `gltest16`, `gltest32` | `GLTEST`: 1454 проверки точек OpenGL через `atim1gl.dll` |
 | `overlay16`, `overlay32` | `OVTEST` на Rage XL: на снимках экрана видео там и такое, как должно быть. У этой карты оверлей как у Mobility, с `YV12` |
 | `dosvga` | `DOSVGA` в окне DOS: BIOS карты ставит текстовый режим, рабочий стол не должен потерять свой; затем `DOSVGA /F` на полном экране, снова в окне и `DDTEST` |
 | `haltest` | `HALTEST /T` из win98rw |
