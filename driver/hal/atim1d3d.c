@@ -196,9 +196,10 @@ typedef struct {
     WORD palette;               /* the number in palettes[], + 1 */
     BYTE chain[2];              /* where find_chain() last found its copies, + 1; NO_CHAIN; 0: not known */
 } SURF;                         /* 64 bytes */
-#define PAGES 32
+#define PAGES 128
 static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGES];
 static SURF surfs[PAGES][256];
+static BYTE page_at[64];        /* where the page of these handles was last */
 static DWORD tick;
 
 static void invalidate_wide(int n);
@@ -207,12 +208,16 @@ static void invalidate_wide(int n);
 static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
 {
     DWORD first = handle & ~255u;
-    for (int i = 0; i < PAGES; i++)
-        if (pages[i].dd == dd && pages[i].pid == pid && pages[i].first == first) {
-            pages[i].used = ++tick;
-            return &surfs[i][handle & 255];
-        }
-    return NULL;
+    BYTE *at = &page_at[handle >> 8 & 63];
+    int i = *at;
+    if (pages[i].first != first || pages[i].dd != dd || pages[i].pid != pid) {
+        for (i = 0; pages[i].first != first || pages[i].dd != dd || pages[i].pid != pid;)
+            if (++i == PAGES)
+                return NULL;
+        *at = (BYTE)i;
+    }
+    pages[i].used = ++tick;
+    return &surfs[i][handle & 255];
 }
 
 /* a new page; when all are taken, the one not used for the longest time */

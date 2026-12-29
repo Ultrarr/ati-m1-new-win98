@@ -750,6 +750,40 @@ static void changes(DWORD seed)
             draw(D3DPT_TRIANGLESTRIP, v, 4);
         }
 }
+/* More surfaces than the driver could once tell apart: each level of a chain
+ * is one. Those that came first are drawn after the last has come. */
+#define SURFACES 9600
+static HRESULT many(IDirectDrawSurface7 **t, int n)
+{
+    for (int i = 0; i < n; i++) {
+        DDSURFACEDESC2 d;
+        TRY(surface(DDSCAPS_TEXTURE | (on == &hw ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY), 0, 8, 8, &formats[T565], 4, &t[i]));
+        ZeroMemory(&d, sizeof d);
+        d.dwSize = sizeof d;
+        TRY(IDirectDrawSurface7_Lock(t[i], NULL, &d, DDLOCK_WAIT, NULL));
+        for (DWORD y = 0; y < 8; y++)
+            for (DWORD x = 0; x < 8; x++)
+                ((WORD *)((BYTE *)d.lpSurface + (LONG)y * d.lPitch))[x] = (WORD)(i * 40503 + (int)(x / 4 + y / 4) * 0x4208);
+        TRY(IDirectDrawSurface7_Unlock(t[i], NULL));
+    }
+    return S_OK;
+}
+static void s_surfaces(void)
+{
+    static IDirectDrawSurface7 *t[SURFACES / 4];
+    ZeroMemory(t, sizeof t);
+    const int n = on == &hw ? SURFACES / 4 : 512;
+    many(t, n);
+    for (int i = 0; i < n + 512; i++) {         /* win98rw tells the driver of a texture when it is drawn */
+        const int k = i < n ? i : i - n;
+        IDirect3DDevice7_SetTexture(dev, 0, t[k]);
+        quad((float)(k % 32 * 8), (float)(k / 32 % 16 * 8), 8, 8, .5f, WHITE, WHITE, NONE, NONE);
+    }
+    tex(0, -1);
+    for (int i = 0; i < SURFACES / 4; i++)
+        if (t[i])
+            IDirectDrawSurface7_Release(t[i]);
+}
 static void s_changes(void) { changes(1); }
 static void s_more_changes(void) { changes(77); }
 
@@ -774,7 +808,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_bias_sharp, 16), S(s_bias_soft, 16),
     S(s_blend_saturate, 18), S(s_factor_alpha, 18), S(s_factor_alpha_back, 18), S(s_two_factor_alpha, 26), S(s_diffuse_alpha, 26),
     S(s_add_smooth, 18), S(s_add_smooth_factor, 18), S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18),
-    S(s_table_blend, 24), S(s_zbias, 10), S(s_changes, 34), S(s_more_changes, 34),
+    S(s_table_blend, 24), S(s_zbias, 10), S(s_changes, 34), S(s_more_changes, 34), S(s_surfaces, 10),
 };
 
 static void defaults(void)
