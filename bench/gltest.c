@@ -1322,6 +1322,33 @@ static void s_many(void)
     glDeleteTextures(80, n);
     ERR(0);
 }
+static void s_names(void)
+{
+    /* more textures than the driver had numbers for once */
+    enum { N = 1500 };
+    static GLuint n[N];
+    BYTE t[8 * 8 * 3];
+    glEnable(GL_TEXTURE_2D);
+    glGenTextures(N, n);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < N; i++) {
+            for (int k = 0; k < 64; k++)
+                t[3 * k] = (BYTE)(i % 16 * 16), t[3 * k + 1] = (BYTE)(i / 16 % 16 * 16), t[3 * k + 2] = (BYTE)(i / 256 * 40);
+            glBindTexture(GL_TEXTURE_2D, n[i]);
+            if (!pass) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 8, 8, 0, GL_RGB, GL_UNSIGNED_BYTE, t);
+            }
+            quad((float)(i % 50 * 4), (float)(i / 50 * 4), (float)(i % 50 * 4 + 4), (float)(i / 50 * 4 + 4), 0);
+        }
+        for (int i = 0; i < N; i += 7)
+            see(i % 50 * 4 + 2, i / 50 * 4 + 2, i % 16 * 16, i / 16 % 16 * 16, i / 256 * 40, "one of 1500 textures");
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDeleteTextures(N, n);
+    ERR(0);
+}
 static void s_mask(void)
 {
     glEnable(GL_DEPTH_TEST);
@@ -1533,7 +1560,7 @@ static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "perspective", s_perspective }, { "near plane", s_near }, { "light", s_light }, { "fog", s_fog }, { "clip planes", s_clip }, { "lines", s_lines },
     { "arrays", s_arrays }, { "lists", s_lists }, { "pixels", s_pixels }, { "states", s_state }, { "evaluators", s_eval },
     { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
-    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes } };
+    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes }, { "texture names", s_names } };
 
 static void save(int n)
 {

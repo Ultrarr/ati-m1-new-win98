@@ -4,8 +4,8 @@
 
 /* The palettes of textures, by the runtime's handles, as the chip has them:
  * 16 bits a colour and no alpha. Games give each texture its own, and its
- * copy in system memory too, so there are as many as surface handles. Memory
- * that no program needs is never touched. */
+ * copy in system memory too. Memory that no program needs is never
+ * touched. */
 #define PALETTES 8192
 #define PALETTE_LISTS 1024
 static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, handle; WORD next, refs; } palettes[PALETTES];
