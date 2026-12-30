@@ -1794,6 +1794,9 @@ static BOOL prepare(CONTEXT3D *c)
         vs.how |= V_SPECULAR;
         set(FOG, vs.fog);
     }
+    /* Fold ((d ^ xor) & and) | or into (d & and) ^ xor once per state. */
+    vs.xor = (vs.xor & vs.and) | vs.or;
+    vs.and &= ~vs.or;
     vs.from = vs.how & V_TEXTURE ? 0 : vs.how & V_SPECULAR ? 3 : vs.how & V_Z ? 4 : 5;
     if (texels_changed) {
         need(1);
@@ -1878,7 +1881,7 @@ static DWORD colours(const BYTE *v, DWORD *specular)
     DWORD s = vs.ospecular ? *(const DWORD *)(v + vs.ospecular) : A_BITS;
     DWORD f = vs.table_fog ? table_fog(((const TLV *)v)->z) : s >> 24, c, sum = vs.specular ? s & RGB_BITS : 0;
 
-    c = ((d ^ vs.xor) & vs.and) | vs.or;
+    c = (d & vs.and) ^ vs.xor;
     if (vs.twice)
         c = (c & A_BITS) | add_rgb(c, c);
     if (vs.add) {
@@ -1936,7 +1939,7 @@ static inline void send_vertex(int n, const BYTE *v)
         color = colours(v, &special);
     else {
         color = *(const DWORD *)(v + vs.ocolor);
-        color = ((color ^ vs.xor) & vs.and) | vs.or;
+        color = (color & vs.and) ^ vs.xor;
         if (how & V_SPECULAR)
             special = *(const DWORD *)(v + vs.ospecular);
     }
@@ -2072,6 +2075,7 @@ typedef struct {
 
 /* the FPU's part of it; z on its own when many triangles are culled */
 #define V_LATE_Z 64
+#define V_TL 128                /* diffuse at 16, texture coordinates at 24 and 32 */
 ALWAYS void place_z(CORNER *k, const BYTE *v)
 {
     k->z.f = ((const TLV *)v)->z * (65535.0f / 65536.0f) + 1.0f;    /* 1 + z has z in its 23 low bits */
@@ -2095,13 +2099,13 @@ ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, const CORNER *k, DWOR
     *o = (DWORD)(6 - from) << 16 | (INDEX(R_VERTEX(0)) + n * 8 + from);
     o += 8 - from;
     if (how & V_TEXTURE) {
-        const DWORD *t = (const DWORD *)(v + vs.ouv);
+        const DWORD *t = (const DWORD *)(v + (how & V_TL ? 24 : vs.ouv));
         DWORD w = how & V_AFFINE ? 0x3F800000 : ((const DWORD *)v)[3];
         r[0] = t[0];
         r[1] = t[1];
         r[2] = w;
         if (how & V_TEXTURE2) {
-            t = (const DWORD *)(v + vs.ouv2);
+            t = (const DWORD *)(v + (how & V_TL ? 32 : vs.ouv2));
             o[0] = 2u << 16 | second[n];
             o[1] = t[0];
             o[2] = t[1];
@@ -2118,7 +2122,7 @@ ALWAYS DWORD *write_vertex(DWORD *o, int n, const BYTE *v, const CORNER *k, DWOR
             r[3] = *(const DWORD *)(v + vs.ospecular);
         else if (from < 3)
             r[3] = 0;
-        r[5] = ((*(const DWORD *)(v + vs.ocolor) ^ vs.xor) & vs.and) | vs.or;
+        r[5] = (*(const DWORD *)(v + (how & V_TL ? 16 : vs.ocolor)) & vs.and) ^ vs.xor;
     }
     if (how & V_Z)
         r[4] = __builtin_expect(k->z.i >> 23 == 127, 1) ? (DWORD)k->z.i << 9 : k->z.i < 0x3F800000 ? 0 : 0xFFFF0000;
@@ -2436,10 +2440,10 @@ typedef struct {
     static void points_##how(const BYTE *v, DWORD n) { any_points(v, n, how); }
 #define EACH(m) m(0) m(1) m(3) m(4) m(5) m(7) m(8) m(9) m(11) m(12) m(13) m(15) \
                 m(20) m(21) m(23) m(28) m(29) m(31) \
-                m(33) m(35) m(37) m(39) m(41) m(43) m(45) m(47) m(53) m(55) m(61) m(63)
+                m(33) m(35) m(37) m(39) m(41) m(43) m(45) m(47) m(53) m(55) m(61) m(63) m(137) m(139)
 EACH(MAKE)
 #define ENTRY(how) [how] = { list_##how, strip_##how, fan_##how, indexed_##how, points_##how },
-static const COPY copies[64] = { EACH(ENTRY) };
+static const COPY copies[] = { EACH(ENTRY) };
 #pragma GCC diagnostic pop
 
 /* the copy for the states; prepare() chose the registers. NULL: slowly */
@@ -2447,7 +2451,11 @@ static const COPY *fast;
 
 static void choose(void)
 {
-    const COPY *c = &copies[vs.how | (vs.affine && vs.how & V_TEXTURE ? V_AFFINE : 0)];
+    DWORD how = vs.how | (vs.affine && vs.how & V_TEXTURE ? V_AFFINE : 0);
+    if ((how == (V_TEXTURE | V_Z) || how == (V_TEXTURE | V_TEXTURE2 | V_Z)) &&
+        vs.ocolor == 16 && vs.ouv == 24 && (!(how & V_TEXTURE2) || vs.ouv2 == 32))
+        how |= V_TL;
+    const COPY *c = &copies[how];
     fast = bm && vs.nearer == 0 && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT && c->list ? c : NULL;
 }
 

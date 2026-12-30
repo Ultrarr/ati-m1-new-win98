@@ -342,6 +342,8 @@ static void s_two_modulate_replace(void)
     shaded();
 }
 static void s_two_own_uv(void) { ts(1, D3DTSS_TEXCOORDINDEX, 1); s_two_modulate(); }
+/* Same two textures and Z, but stage zero reads the second coordinate pair. */
+static void s_swapped_uv(void) { ts(0, D3DTSS_TEXCOORDINDEX, 1); s_two_modulate(); }
 static void s_small(void) { tex(0, TSMALL); shaded(); }     /* 2 x 2 texels */
 static void s_two_small(void) { tex(0, T4444); tex(1, TSMALL); op(1, D3DTOP_MODULATE, D3DTOP_SELECTARG2); shaded(); }
 static void s_two_add(void) { tex(0, T565); tex(1, TLIGHT); op(1, D3DTOP_ADD, D3DTOP_SELECTARG2); ts(1, D3DTSS_TEXCOORDINDEX, 1); shaded(); }
@@ -793,7 +795,8 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_diffuse_ta, 22), S(s_mod2x, 18), S(s_add, 16), S(s_decal, 22), S(s_factor, 16), S(s_complement, 16), S(s_atest, 18),
     S(s_atest_modulated, 18), S(s_specular, 18), S(s_fog, 14), S(s_fog_texture, 18), S(s_fog_blend, 24),
     S(s_fog_blend_replace, 24), S(s_fog_specular_blend, 24), S(s_blend_one_one, 18), S(s_blend_lightmap, 18),
-    S(s_blend_destcolor, 18), S(s_two_modulate, 34), S(s_two_modulate_replace, 34), S(s_two_own_uv, 34), S(s_two_add, 24),
+    S(s_blend_destcolor, 18), S(s_two_modulate, 34), S(s_two_modulate_replace, 34), S(s_two_own_uv, 34),
+    S(s_swapped_uv, 34), S(s_two_add, 24),
     S(s_two_add_replace, 24), S(s_two_blend, 24), S(s_keyed, 16), S(s_clamp, 16), S(s_perspective, 16), S(s_mips, 16),
     S(s_mips_near, 16),
     S(s_second_only, 22), S(s_second_modulate, 22), S(s_second_add, 22), S(s_second_decal, 22), S(s_second_diffuse, 16),
