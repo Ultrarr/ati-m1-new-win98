@@ -320,7 +320,35 @@ BOOL stretch(DWORD dop, DWORD bytes, const RECT *to, DWORD lin, DWORD pitch, con
     return TRUE;
 }
 
-/* The CPU's pixels as packets: the chip writes them when it comes to them,
+/* The source can be changed or freed as soon as upload returns. Keep the
+ * handle local to this process and the page locks local to one request. */
+static BOOL direct_upload(DWORD dst, const BYTE *src, DWORD size)
+{
+    HANDLE dev;
+    DWORD returned;
+    BOOL ok;
+    if (!m1->upload_enabled || size < 8192 || size > (M1_DMA_SLOTS - 1) * 4096 ||
+        ((dst | (DWORD)src | size) & 3) ||
+        (DWORD)src < 0x400000 || (DWORD)src > 0xC0000000u - size ||
+        (DWORD)src - m1->fb_lin < 0x800000)
+        return FALSE;
+    dev = CreateFileA("\\\\.\\ATIM1VXD", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (dev == INVALID_HANDLE_VALUE)
+        return FALSE;
+    engine_wait();
+    m1->upload_from = (DWORD)src;
+    m1->upload_to = dst;
+    m1->upload_size = size;
+    ok = DeviceIoControl(dev, M1_UPLOAD, (void *)src, size, NULL, 0, &returned, NULL);
+    m1->upload_size = 0;
+    m1->upload_from = 0;
+    CloseHandle(dev);
+    if (m1->reinit)
+        engine_take();
+    return ok;
+}
+
+/* For small or strided transfers, the CPU's pixels as packets: the chip writes them when it comes to them,
  * after the triangles that still need the old ones, and nobody waits for it.
  * (Straight to the video memory each write goes over the bus by itself, and
  * the engine must have finished first.) A row goes in whole dwords, and a
@@ -349,6 +377,10 @@ BOOL upload(DWORD lin, DWORD pitch, DWORD bytes, int x, int y, int w, int h, con
     }
     if (in_3d)
         leave_3d();
+    if (!x && y >= 0 && h > 0 && pitch && pitch == row && from_pitch == (LONG)pitch &&
+        (DWORD)h <= m1->vram / pitch && (DWORD)y <= m1->vram / pitch &&
+        direct_upload(lin - m1->fb_lin + (DWORD)y * pitch, from, row * (DWORD)h))
+        return TRUE;
     need(5);
     put(R_DP_PIX_WIDTH, pix_width(bytes));
     put(R_DP_MIX, 7 << 16 | 3);

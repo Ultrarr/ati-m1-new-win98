@@ -4,7 +4,9 @@
 #ifndef M1INFO_H
 #define M1INFO_H
 
-#define M1_VERSION   7
+#define M1_VERSION   8
+#define M1_DMA_SLOTS 768         /* 12 KiB descriptors + 4 KiB PTE scratch */
+#define M1_UPLOAD    0x4D310001ul   /* synchronous ATIM1VXD request */
 #define OV_WIDTH     720        /* the most pixels across in a picture for the overlay */
 #define M1_MODES     48         /* the most modes taken from the BIOS */
 #define M1_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
@@ -67,6 +69,8 @@ typedef struct {
     DWORD nmodes;
     M1MODE modes[M1_MODES];
     M1CB32 cb;
+    volatile DWORD upload_enabled;
+    volatile DWORD upload_from, upload_to, upload_size; /* pending HAL upload, byte offset in VRAM */
 } M1INFO;
 #pragma pack(pop)
 
@@ -127,6 +131,7 @@ typedef struct {
 #define R_SRC_Y_X            0x58C
 #define R_SRC_HEIGHT1_WIDTH1 0x598
 #define R_SRC_CNTL           0x5B4
+#define   SRC_BM_TO_FB       0x00000700ul   /* bus master on, in step, memory to frame buffer */
 #define   SRC_BM_TO_REGS     0x00000F00ul   /* bus master on, in step with the engine, memory to registers */
 #define R_TEX_OFF(n)         (0x5C0 + (n) * 4)      /* the level of 2^n texels */
 #define R_SCALE_OFF          0x5C0

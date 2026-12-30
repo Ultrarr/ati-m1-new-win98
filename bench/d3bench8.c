@@ -6,7 +6,7 @@
 #define W 640
 #define H 480
 #define NTEX 8
-#define TEXSIZE 64
+extern int tex_size;
 struct vtx { float x, y, z, rhw; DWORD c, s; float u, v; };
 #define FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1)
 struct vtx2 { struct vtx v; float u2, v2; };
@@ -40,7 +40,7 @@ HRESULT open8(HWND w)
     pp.Flags = D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
     hr = IDirect3D8_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, w, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev);
     for (int i = 0; i < NTEX && SUCCEEDED(hr); i++)
-        hr = IDirect3DDevice8_CreateTexture(dev, TEXSIZE, TEXSIZE, 1, 0, D3DFMT_R5G6B5, D3DPOOL_MANAGED, &tex[i]);
+        hr = IDirect3DDevice8_CreateTexture(dev, tex_size, tex_size, 1, 0, D3DFMT_R5G6B5, D3DPOOL_MANAGED, &tex[i]);
     return hr;
 }
 

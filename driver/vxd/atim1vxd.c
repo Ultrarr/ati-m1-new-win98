@@ -98,6 +98,129 @@ static void pci_write(DWORD dev, DWORD reg, DWORD v)
     outpd(0xCFC, v);
 }
 
+/* A synchronous scatter/gather upload. No physical addresses in the API.
+ * Only the HAL, under the Win16 lock, can have an upload pending. It drains
+ * the packet queue first and cannot recycle the source until we return. */
+typedef struct { DWORD to, from, command, zero; } DMA_DESC;
+static DMA_DESC *dma;
+static DWORD dma_phys, dma_limit, dma_regs, packet_base;
+static volatile DWORD dma_active;
+
+static void dma_init(void)
+{
+    /* A separate 16 KiB table. Its last page is scratch for the PTEs. */
+    dma = (DMA_DESC *)_PageAllocate(4, PG_SYS, 0, 3, 0, 0xFFFFF, &dma_phys,
+                                    PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
+    if (!dma || (dma_phys & 16383)) {
+        dma = NULL;
+        return;
+    }
+    info->upload_enabled = 1;
+    dma_limit = info->vram;
+    dma_regs = info->regs_lin;
+    packet_base = info->bm_phys;
+}
+
+#define DMA_REG(r) (*(volatile DWORD *)(dma_regs + (r)))
+
+static BOOL dma_idle(void)
+{
+    return !(DMA_REG(R_FIFO_STAT) & 0xFFFF) && !(DMA_REG(R_GUI_STAT) & 1);
+}
+
+static BOOL dma_run(DWORD n, DWORD tail)
+{
+    DWORD i, g, bus;
+    if (!dma_idle() || (DMA_REG(R_BM_GUI_TABLE) & ~15ul) != tail)
+        return 0;
+    _asm {
+        lock add dword ptr [esp], 0
+    }
+    DMA_REG(R_BM_GUI_TABLE_CMD) = dma_phys;
+    DMA_REG(R_SRC_CNTL) = SRC_BM_TO_FB;
+    DMA_REG(R_DST_HEIGHT_WIDTH) = 0;
+    for (i = 0; i < 5000000; i++) {
+        if ((DMA_REG(R_BM_GUI_TABLE) & ~15ul) == dma_phys + n * 16 && dma_idle()) {
+            DMA_REG(R_SRC_CNTL) = 0;
+            DMA_REG(R_BM_GUI_TABLE_CMD) = tail;
+            return 1;
+        }
+    }
+    /* Stop all reads before dropping the locks. The HAL will rebuild the
+     * packet ring and retry through HOST_DATA. */
+    bus = DMA_REG(R_BUS_CNTL);
+    DMA_REG(R_BUS_CNTL) = bus | BUS_MASTER_DIS;
+    g = DMA_REG(R_GEN_TEST_CNTL);
+    DMA_REG(R_GEN_TEST_CNTL) = g & ~GUI_ENGINE_ENABLE;
+    DMA_REG(R_GEN_TEST_CNTL) = g | GUI_ENGINE_ENABLE;
+    DMA_REG(R_SRC_CNTL) = 0;
+    DMA_REG(R_BM_GUI_TABLE_CMD) = tail;
+    (void)DMA_REG(R_BUS_CNTL);
+    info->upload_enabled = 0;
+    info->reinit = 1;
+    return 0;
+}
+
+static BOOL dma_upload(DWORD from, DWORD to, DWORD size)
+{
+    DWORD page = from >> 12, off = from & 4095, n, i, part, tail;
+    DWORD *pt = (DWORD *)(dma + M1_DMA_SLOTS);
+    BOOL ok = 0;
+
+    if (!size || size > dma_limit || to > dma_limit - size || to < info->pitch * info->height ||
+        from < 0x400000ul || from > 0xC0000000ul - size || ((from | to | size) & 3))
+        return 0;
+    n = (off + size + 4095) >> 12;
+    if (n > M1_DMA_SLOTS || !_LinPageLock(page, n, 0))
+        return 0;
+    if (_CopyPageTable(page, n, pt, 0)) {
+        for (i = 0; i < n; i++) {
+            /* Present, user accessible, cached memory only. */
+            if ((pt[i] & 0x1D) != 5)
+                break;
+            part = 4096 - off;
+            if (part > size)
+                part = size;
+            dma[i].to = to;
+            dma[i].from = (pt[i] & ~4095ul) + off;
+            dma[i].command = part | (part == size ? 0x80000000ul : 0);
+            dma[i].zero = 0;
+            size -= part;
+            to += part;
+            off = 0;
+        }
+        tail = info->bm_tail;
+        if (i == n && tail && !(tail & 15) && tail - packet_base < 16384 &&
+            info->owner == OWNER_HAL && !info->reinit && !info->busy)
+            ok = dma_run(n, tail);
+    }
+    _LinPageUnLock(page, n, 0);
+    return ok;
+}
+
+DWORD __stdcall dma_ioctl(struct DIOCParams *p)
+{
+    DWORD result = 1, from, size, old = 1;
+    if (!p->dwIoControlCode || p->dwIoControlCode == 0xFFFFFFFFul)
+        return 0;
+    if (p->dwIoControlCode != M1_UPLOAD || !dma || !info->upload_enabled || p->lpOverlapped)
+        return 1;
+    _asm {
+        mov eax, 1
+        xchg eax, [dma_active]
+        mov [old], eax
+    }
+    if (old)
+        return 1;
+    from = p->lpInBuffer;
+    size = p->cbInBuffer;
+    if (from == info->upload_from && size == info->upload_size &&
+        dma_upload(from, info->upload_to, size))
+        result = 0;
+    dma_active = 0;
+    return result;
+}
+
 /* one physical block for the chip's bus master, on a 16 KB boundary; without
  * it the driver works, but slower */
 static void init_bm(DWORD dev)
@@ -110,6 +233,7 @@ static void init_bm(DWORD dev)
         info->bm_lin = lin;
         info->bm_phys = phys;
         info->bm_pages = n;
+        dma_init();
         /* the upper half are status bits that a 1 clears */
         pci_write(dev, 4, (pci(dev, 4) & 0xFFFF) | 4);
         return;
@@ -259,6 +383,13 @@ DWORD __stdcall device_init(void)
 void __declspec(naked) VXD_control(void)
 {
     _asm {
+        cmp eax, W32_DEVICEIOCONTROL
+        jne normal
+        push esi
+        call dma_ioctl
+        clc
+        ret
+    normal:
         cmp eax, Device_Init
         je init
         cmp eax, Sys_Dynamic_Device_Init

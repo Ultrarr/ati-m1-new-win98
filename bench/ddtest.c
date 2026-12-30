@@ -5,6 +5,7 @@
  * memory, are repeated in system memory and compared; then flips of three pages, their order and rate. Log:
  * C:\DDTEST.LOG and port E9.
  *   /B 8|16|32  depth (16)    /N n   blits (3000)      /F n   flips (180)
+ *   /U n    time n full uploads from system memory (0)
  * Exit code: the number of failures.
  * SPDX-License-Identifier: MIT */
 #define INITGUID
@@ -17,7 +18,7 @@
 enum { W = 640, H = 480, SW = 320, SH = 240, KEY = 0x25 };
 
 static FILE *f;
-static int bad, bpp = 16;
+static int bad, bpp = 16, uploads;
 static BYTE model[3][SH][SW * 4];
 static LPDIRECTDRAWSURFACE s[3];                /* the third in system memory: only read */
 
@@ -146,6 +147,34 @@ static void blits(int count)
         IDirectDrawSurface_Unlock(s[i], NULL);
         same(i, "write", 0);
     }
+    if (uploads > 0) {
+        DWORD start = GetTickCount(), ms;
+        DDSURFACEDESC d = { 0 };
+        d.dwSize = sizeof d;
+        for (int i = 0; i < uploads; i++)
+            if (!hr(IDirectDrawSurface_Blt(s[0], NULL, s[2], NULL, DDBLT_WAIT, NULL), "upload"))
+                return;
+        /* The last async blit must have finished when we stop the clock. */
+        if (!hr(IDirectDrawSurface_Lock(s[0], NULL, &d, DDLOCK_WAIT | DDLOCK_READONLY, NULL), "upload drain"))
+            return;
+        ms = GetTickCount() - start;
+        IDirectDrawSurface_Unlock(s[0], NULL);
+        memcpy(model[0], model[2], sizeof model[0]);
+        if (!same(0, "upload", uploads))
+            return;
+        say("%d uploads of %d bytes in %lu ms", uploads, SW * SH * by, ms);
+    }
+    /* Full rows cross page boundaries, with different source and destination
+     * offsets. Check the untouched rows as well as the two partial pages. */
+    for (int i = 0; i < 2; i++) {
+        RECT src = { 0, 1 + i, SW, SH - 3 }, dst = { 0, 3, SW, SH - 1 - i };
+        if (!hr(IDirectDrawSurface_Blt(s[i], &dst, s[2], &src, DDBLT_WAIT, NULL), "full rows from RAM"))
+            return;
+        for (int y = 0; y < dst.bottom - dst.top; y++)
+            memcpy(model[i][dst.top + y], model[2][src.top + y], (size_t)(SW * by));
+        if (!same(i, "full rows from RAM", i))
+            return;
+    }
     for (int n = 1; n <= count; n++) {
         int op = rnd(bpp == 8 ? 4 : 5), to = rnd(2), from = op == 2 ? to : !to;    /* 0 fill, 1 copy, 2 within one, 3 keyed, 4 to another size */
         int w = 1 + rnd(rnd(3) ? 40 : SW - 1), h = 1 + rnd(rnd(3) ? 40 : SH - 1);
@@ -248,6 +277,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     char *p;
     if ((p = strstr(cmd, "/B")))
         bpp = atoi(p + 2);
+    if ((p = strstr(cmd, "/U")))
+        uploads = atoi(p + 2);
     if ((p = strstr(cmd, "/N")))
         count = atoi(p + 2);
     if ((p = strstr(cmd, "/F")))

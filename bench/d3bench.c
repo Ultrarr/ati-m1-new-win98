@@ -6,12 +6,12 @@
  * waits for the card before the clock is read. The CRC is that of the
  * scene's picture, to see that a faster driver still draws the same.
  *
- *   D3BENCH [/6] [/7] [/8] [/M ms] [/F frames] [/S scene] [/E]
+ *   D3BENCH [/6] [/7] [/8] [/M ms] [/F frames] [/S scene] [/E] [/L]
  *
  * Default: all three interfaces, 2000 ms for each scene. /F ends a scene
  * after that many frames too. /E is for an emulator, which draws pixels in
  * software: no scenes that measure the card's fill rate. /S 1 to 10 picks one
- * scene, in the order of the log.
+ * scene, in the order of the log. /L selects 256x256 textures instead of 64x64.
  *
  * Results go to C:\D3BENCH.LOG and to port E9 (the emulators' debug port).
  */
@@ -27,7 +27,7 @@
 #define W 640
 #define H 480
 #define NTEX 8
-#define TEXSIZE 64
+int tex_size = 64;
 
 struct vtx { float x, y, z, rhw; DWORD c, s; float u, v; };
 #define FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1)
@@ -97,8 +97,8 @@ static DWORD crc16bpp(const BYTE *p, LONG pitch)
 
 static void paint(WORD *p, LONG pitch, DWORD seed)
 {
-    for (int y = 0; y < TEXSIZE; y++, p = (WORD *)((BYTE *)p + pitch))
-        for (int x = 0; x < TEXSIZE; x++)
+    for (int y = 0; y < tex_size; y++, p = (WORD *)((BYTE *)p + pitch))
+        for (int x = 0; x < tex_size; x++)
             p[x] = (WORD)((x ^ y) * 0x0841 + seed * 0x1863);
 }
 
@@ -205,7 +205,7 @@ static HRESULT open67(HWND w, BOOL old)
     TRY(surface(DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY, 0, W, H, 16, 0xFFFF, 0, &zbuf));
     TRY(IDirectDrawSurface7_AddAttachedSurface(back, zbuf));
     for (int i = 0; i < NTEX; i++) {
-        TRY(surface(DDSCAPS_TEXTURE, DDSCAPS2_TEXTUREMANAGE, TEXSIZE, TEXSIZE, 16, 0, 0, &tex7[i]));
+        TRY(surface(DDSCAPS_TEXTURE, DDSCAPS2_TEXTUREMANAGE, tex_size, tex_size, 16, 0, 0, &tex7[i]));
         TRY(fill7(i, i));
     }
     return S_OK;
@@ -496,7 +496,7 @@ static const struct scene { const char *name; HRESULT (*draw)(const struct api *
     { "texture_switch", s_switch, SMALL / 2, "draws/s" },
     { "state_switch", s_states, SMALL / 2, "draws/s" },
     { "mesh", s_mesh, MESHES * NINDICES / 3, "triangles/s" },
-    { "texture_upload", s_upload, NTEX * TEXSIZE * TEXSIZE * 2 / 1024, "KB/s" },
+    { "texture_upload", s_upload, 0 /* depends on /L */, "KB/s" },
 };
 
 static HRESULT frame(const struct api *a, const struct scene *s)
@@ -529,8 +529,9 @@ static HRESULT measure(const struct api *a, const struct scene *s, DWORD ms, DWO
     TRY(a->read(NULL));
     QueryPerformanceCounter(&t);
     us = (DWORD)((t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+    DWORD work = s->work ? s->work : (DWORD)(NTEX * tex_size * tex_size * 2 / 1024);
     say("D3BENCH: %s %-17s %8lu %s, %lu us/frame, %lu frames, crc %08lx", a->name, s->name,
-        (DWORD)((ULONGLONG)s->work * frames * 1000000 / us), s->unit, us / frames, frames, crc);
+        (DWORD)((ULONGLONG)work * frames * 1000000 / us), s->unit, us / frames, frames, crc);
     return S_OK;
 }
 
@@ -554,6 +555,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 pick |= 1 << (p[1] - '6');
             if ((p[1] | 32) == 'e')
                 emulator = 1;
+            if ((p[1] | 32) == 'l')
+                tex_size = 256;
             if ((p[1] | 32) == 'm' || (p[1] | 32) == 'f' || (p[1] | 32) == 's') {
                 DWORD *to = (p[1] | 32) == 'm' ? &ms : (p[1] | 32) == 'f' ? &most : &only;
                 for (*to = 0, p += 2; *p == ' ' || (*p >= '0' && *p <= '9'); p++)
@@ -572,6 +575,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.hInstance = inst;
     wc.lpszClassName = "D3BENCH";
     RegisterClassA(&wc);
+    if (tex_size != 64)
+        say("D3BENCH: textures %dx%d", tex_size, tex_size);
     build();
     int bad = 0;
     for (int i = 0; i < 3; i++) {
