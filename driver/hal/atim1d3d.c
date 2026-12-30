@@ -3039,6 +3039,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             break;
 
         default: {
+            /* The DX3 runtime can leave an empty D3DOP_EXIT at the very
+             * end of an execute buffer (Hellbender, Monster Truck Madness).
+             * The DP2 parser does not recognise that legacy terminator. */
+            if (q == end && cmd->bCommand == D3DOP_EXIT && !cmd->bReserved && !n)
+                break;
             void *next = NULL;
             HRESULT hr = parse_unknown ? parse_unknown((void *)p, &next) : COMMAND_UNPARSED;
             if (FAILED(hr) || !next) {
