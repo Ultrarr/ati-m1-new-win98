@@ -107,7 +107,14 @@ BOOL still_shown(DWORD lin)
 {
     if (__builtin_expect(!flip_pending, 1))
         return FALSE;
-    return (flip_waits(SCREEN) && lin == flip_from[SCREEN]) || (flip_waits(OVERLAY) && lin == flip_from[OVERLAY]);
+    /* Only a page leaving the screen can need the vertical blank.
+     * In particular, don't poll the same MMIO register twice for a
+     * texture or an unrelated back buffer. */
+    if ((flip_pending & (1 << SCREEN)) && lin == flip_from[SCREEN])
+        return flip_waits(SCREEN);
+    if ((flip_pending & (1 << OVERLAY)) && lin == flip_from[OVERLAY])
+        return flip_waits(OVERLAY);
+    return FALSE;
 }
 
 static void next_blank(void)
