@@ -2735,6 +2735,23 @@ static DWORD vertex_size(const D3DHAL_DRAWPRIMITIVES2DATA *d)
     return size;
 }
 
+/* With two pages the runtime can immediately resubmit the same DP2 packet
+ * thousands of times before the next blank. Only poll for a page that is
+ * actually leaving the display. Space out PCI reads and bound each visit
+ * to the HAL even if the display stops scanning. */
+static BOOL page_busy(DWORD lin)
+{
+    if (!still_shown(lin))
+        return FALSE;
+    for (int poll = 0; poll < 256; ++poll) {
+        for (int delay = 0; delay < 1024; ++delay)
+            __asm__ volatile("");
+        if (!still_shown(lin))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 {
     CONTEXT3D *c = find_context(d->dwhContext);
@@ -2753,7 +2770,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         d->ddrval = CONTEXT_BAD;
         return HANDLED;
     }
-    if (c->rt && still_shown(c->rt->lpGbl->fpVidMem)) {
+    if (c->rt && page_busy(c->rt->lpGbl->fpVidMem)) {
         d->ddrval = DDERR_WASSTILLDRAWING;      /* the runtime calls again */
         return HANDLED;
     }
