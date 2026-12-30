@@ -353,11 +353,22 @@ typedef union { float f; DWORD d; LONG i; } BITS;
 static inline int code_of(const float *c)
 {
     float w = c[3];
+    /* Strictly inside a positive w, no plane or guard test can fail.
+     * IEEE single magnitudes have unsigned order. Keep the signed plane
+     * tests for the boundary, negative w and non-finite coordinates. */
+    DWORD limit = ((BITS){ w }).d;
+    if (limit < 0x7F800000u &&
+        (((BITS){ c[0] }).d & 0x7FFFFFFFu) < limit &&
+        (((BITS){ c[1] }).d & 0x7FFFFFFFu) < limit &&
+        (((BITS){ c[2] }).d & 0x7FFFFFFFu) < limit)
+        return 0;
     int code = (int)(SIGN_OF(w + c[0]) * C_LEFT | SIGN_OF(w - c[0]) * C_RIGHT | SIGN_OF(w + c[1]) * C_BOTTOM |
                      SIGN_OF(w - c[1]) * C_TOP | SIGN_OF(w + c[2]) * C_NEAR | SIGN_OF(w - c[2]) * C_FAR);
     if (code & 15) {
         float x = w * gc->gx, y = w * gc->gy;
-        if (SIGN_OF(x + c[0]) | SIGN_OF(x - c[0]) | SIGN_OF(y + c[1]) | SIGN_OF(y - c[1]))
+        /* Of the two distances along an axis only the smaller can
+         * decide whether a guard plane was crossed. */
+        if (SIGN_OF(x - fabs1(c[0])) | SIGN_OF(y - fabs1(c[1])))
             code |= C_GUARD;
     }
     return code;
@@ -1583,7 +1594,9 @@ static void draw(GLenum mode, const BATCH *b, int nv, const WORD *x, int n)
     attributes(b, nv, cur_base);
     chip.nv = cur_top = cur_base + nv;
     if (LIKELY(!thin && !(c & C_CUT) && !(pipe & P_FACES) && gc->render == GL_RENDER)) {
-        if (!deep_primitive(mode, x, nv, n))
+        /* For affine 2D/3D input positions() wrote rhw = 1 throughout.
+         * Four-component vertices can still supply a varying w. */
+        if ((affine && b->pos.size != 4) || !deep_primitive(mode, x, nv, n))
             quick_primitive(mode, x, n, cur_base);
         if (!chip.nv)                   /* it went out in two halves */
             chip.nv = cur_top;

@@ -804,6 +804,30 @@ static void s_clip(void)
 {
     static const double left[4] = { 1, 0, 0, -50 }, low[4] = { 0, -1, 0, 100 };
     double e[4];
+    /* Test all six canonical planes independently of user clip planes.
+     * Identity projection keeps the supplied homogeneous w. */
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    for (int axis = 0; axis < 3; axis++)
+        for (int side = -1; side <= 1; side += 2)
+            for (int distance = 1; distance <= 3; distance++) {
+                GLfloat p[4] = { 0, 0, 0, 2 };
+                GLboolean valid;
+                p[axis] = (GLfloat)(side * distance);
+                glRasterPos4fv(p);
+                glGetBooleanv(GL_CURRENT_RASTER_POSITION_VALID, &valid);
+                is(valid, distance <= 2, "inside, on or beyond a clip plane");
+            }
+    {
+        GLboolean valid;
+        glRasterPos4f(0, 0, 0, -1);
+        glGetBooleanv(GL_CURRENT_RASTER_POSITION_VALID, &valid);
+        is(valid, GL_FALSE, "negative homogeneous w");
+    }
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    ERR(0);
     glEnable(GL_CLIP_PLANE0);
     glClipPlane(GL_CLIP_PLANE0, left);          /* x > 50 */
     glColor3f(1, 1, 1);
