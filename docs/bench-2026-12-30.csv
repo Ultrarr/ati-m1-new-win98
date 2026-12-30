@@ -1,0 +1,164 @@
+stage,test,scene,value,unit,crc,frames,ms_per_test
+base,GLBENCH,clear and swap,9575.5,fps,,,900
+base,GLBENCH,coloured triangles,124.4,fps,,,900
+base,GLBENCH,textured triangles,121.1,fps,,,900
+base,GLBENCH,textured strips,291.1,fps,,,900
+base,GLBENCH,polygons one by one,135.5,fps,,,900
+base,GLBENCH,"polygons, 2 textures",104.4,fps,,,900
+base,GLBENCH,vertex arrays,380.0,fps,,,900
+base,GLBENCH,one light,232.2,fps,,,900
+base,GLBENCH,three lights,108.8,fps,,,900
+base,GLBENCH,fog,291.1,fps,,,900
+base,GLBENCH,clipped,686.6,fps,,,900
+base,GLBENCH,display list,245.5,fps,,,900
+base,GLBENCH,many textures,93.9,fps,,,900
+base,GLBENCH,many states,69.2,fps,,,900
+base,GLBENCH,small uploads,163.5,fps,,,900
+base,GLBENCH,large upload,154.4,fps,,,900
+base,GLBENCH,text,140.0,fps,,,900
+base,GLBENCH,lines,63.3,fps,,,900
+base,GLBENCH,points,205.5,fps,,,900
+base,GLBENCH,glDrawPixels,193.3,fps,,,900
+base,GLBENCH,glReadPixels,25.0,fps,,,900
+base,GLBENCH,"walls, 2 textures",66.2,fps,,,900
+base,GLBENCH,corridors,176.6,fps,,,900
+base,GLBENCH,crowd,75.1,fps,,,900
+base,GLBENCH,"crowd, palettes",57.7,fps,,,900
+base,D3BENCH dx6,tri,329015,triangles/s,14f9fb10,16,
+base,D3BENCH dx6,tri_tex_z,291097,triangles/s,dd039fb0,16,
+base,D3BENCH dx6,small_draws,90616,draws/s,dd039fb0,16,
+base,D3BENCH dx6,texture_switch,70144,draws/s,d31d7ee4,16,
+base,D3BENCH dx6,state_switch,63837,draws/s,77b2213b,16,
+base,D3BENCH dx6,mesh,584214,triangles/s,efc2cab3,16,
+base,D3BENCH dx6,texture_upload,20452,KB/s,adea73ef,16,
+clip,GLBENCH,clear and swap,9583.3,fps,,,900
+clip,GLBENCH,coloured triangles,131.1,fps,,,900
+clip,GLBENCH,textured triangles,127.0,fps,,,900
+clip,GLBENCH,textured strips,304.4,fps,,,900
+clip,GLBENCH,polygons one by one,140.0,fps,,,900
+clip,GLBENCH,"polygons, 2 textures",107.1,fps,,,900
+clip,GLBENCH,vertex arrays,390.0,fps,,,900
+clip,GLBENCH,one light,235.5,fps,,,900
+clip,GLBENCH,three lights,109.3,fps,,,900
+clip,GLBENCH,fog,297.7,fps,,,900
+clip,GLBENCH,clipped,665.5,fps,,,900
+clip,GLBENCH,display list,254.4,fps,,,900
+clip,GLBENCH,many textures,96.6,fps,,,900
+clip,GLBENCH,many states,70.3,fps,,,900
+clip,GLBENCH,small uploads,164.4,fps,,,900
+clip,GLBENCH,large upload,154.4,fps,,,900
+clip,GLBENCH,text,140.0,fps,,,900
+clip,GLBENCH,lines,65.1,fps,,,900
+clip,GLBENCH,points,208.8,fps,,,900
+clip,GLBENCH,glDrawPixels,194.4,fps,,,900
+clip,GLBENCH,glReadPixels,24.8,fps,,,900
+clip,GLBENCH,"walls, 2 textures",67.4,fps,,,900
+clip,GLBENCH,corridors,176.6,fps,,,900
+clip,GLBENCH,crowd,77.3,fps,,,900
+clip,GLBENCH,"crowd, palettes",59.3,fps,,,900
+clip,D3BENCH dx6,tri,329666,triangles/s,14f9fb10,16,
+clip,D3BENCH dx6,tri_tex_z,290366,triangles/s,dd039fb0,16,
+clip,D3BENCH dx6,small_draws,89156,draws/s,dd039fb0,16,
+clip,D3BENCH dx6,texture_switch,69240,draws/s,d31d7ee4,16,
+clip,D3BENCH dx6,state_switch,63085,draws/s,77b2213b,16,
+clip,D3BENCH dx6,mesh,584287,triangles/s,efc2cab3,16,
+clip,D3BENCH dx6,texture_upload,20444,KB/s,adea73ef,16,
+both,GLBENCH,clear and swap,9557.7,fps,,,900
+both,GLBENCH,coloured triangles,131.1,fps,,,900
+both,GLBENCH,textured triangles,127.0,fps,,,900
+both,GLBENCH,textured strips,302.2,fps,,,900
+both,GLBENCH,polygons one by one,138.1,fps,,,900
+both,GLBENCH,"polygons, 2 textures",104.9,fps,,,900
+both,GLBENCH,vertex arrays,385.5,fps,,,900
+both,GLBENCH,one light,243.3,fps,,,900
+both,GLBENCH,three lights,109.3,fps,,,900
+both,GLBENCH,fog,297.7,fps,,,900
+both,GLBENCH,clipped,665.5,fps,,,900
+both,GLBENCH,display list,252.2,fps,,,900
+both,GLBENCH,many textures,97.2,fps,,,900
+both,GLBENCH,many states,70.7,fps,,,900
+both,GLBENCH,small uploads,164.4,fps,,,900
+both,GLBENCH,large upload,154.6,fps,,,900
+both,GLBENCH,text,140.0,fps,,,900
+both,GLBENCH,lines,65.1,fps,,,900
+both,GLBENCH,points,208.8,fps,,,900
+both,GLBENCH,glDrawPixels,194.4,fps,,,900
+both,GLBENCH,glReadPixels,25.0,fps,,,900
+both,GLBENCH,"walls, 2 textures",68.5,fps,,,900
+both,GLBENCH,corridors,176.6,fps,,,900
+both,GLBENCH,crowd,77.2,fps,,,900
+both,GLBENCH,"crowd, palettes",59.0,fps,,,900
+both,D3BENCH dx6,tri,329606,triangles/s,14f9fb10,16,
+both,D3BENCH dx6,tri_tex_z,290788,triangles/s,dd039fb0,16,
+both,D3BENCH dx6,small_draws,90619,draws/s,dd039fb0,16,
+both,D3BENCH dx6,texture_switch,70109,draws/s,d31d7ee4,16,
+both,D3BENCH dx6,state_switch,63776,draws/s,77b2213b,16,
+both,D3BENCH dx6,mesh,565404,triangles/s,efc2cab3,16,
+both,D3BENCH dx6,texture_upload,20508,KB/s,adea73ef,16,
+axis,GLBENCH,clear and swap,9556.6,fps,,,900
+axis,GLBENCH,coloured triangles,132.2,fps,,,900
+axis,GLBENCH,textured triangles,127.7,fps,,,900
+axis,GLBENCH,textured strips,303.3,fps,,,900
+axis,GLBENCH,polygons one by one,138.8,fps,,,900
+axis,GLBENCH,"polygons, 2 textures",104.9,fps,,,900
+axis,GLBENCH,vertex arrays,387.7,fps,,,900
+axis,GLBENCH,one light,243.3,fps,,,900
+axis,GLBENCH,three lights,109.3,fps,,,900
+axis,GLBENCH,fog,298.8,fps,,,900
+axis,GLBENCH,clipped,657.7,fps,,,900
+axis,GLBENCH,display list,254.4,fps,,,900
+axis,GLBENCH,many textures,97.2,fps,,,900
+axis,GLBENCH,many states,70.7,fps,,,900
+axis,GLBENCH,small uploads,164.4,fps,,,900
+axis,GLBENCH,large upload,154.4,fps,,,900
+axis,GLBENCH,text,140.0,fps,,,900
+axis,GLBENCH,lines,65.1,fps,,,900
+axis,GLBENCH,points,208.8,fps,,,900
+axis,GLBENCH,glDrawPixels,194.4,fps,,,900
+axis,GLBENCH,glReadPixels,25.0,fps,,,900
+axis,GLBENCH,"walls, 2 textures",67.7,fps,,,900
+axis,GLBENCH,corridors,177.7,fps,,,900
+axis,GLBENCH,crowd,77.3,fps,,,900
+axis,GLBENCH,"crowd, palettes",59.3,fps,,,900
+axis,D3BENCH dx6,tri,329602,triangles/s,14f9fb10,16,
+axis,D3BENCH dx6,tri_tex_z,290618,triangles/s,dd039fb0,16,
+axis,D3BENCH dx6,small_draws,90633,draws/s,dd039fb0,16,
+axis,D3BENCH dx6,texture_switch,70117,draws/s,d31d7ee4,16,
+axis,D3BENCH dx6,state_switch,63777,draws/s,77b2213b,16,
+axis,D3BENCH dx6,mesh,565911,triangles/s,efc2cab3,16,
+axis,D3BENCH dx6,texture_upload,20543,KB/s,adea73ef,16,
+guard,GLBENCH,clear and swap,9556.6,fps,,,900
+guard,GLBENCH,coloured triangles,131.4,fps,,,900
+guard,GLBENCH,textured triangles,127.0,fps,,,900
+guard,GLBENCH,textured strips,303.3,fps,,,900
+guard,GLBENCH,polygons one by one,138.8,fps,,,900
+guard,GLBENCH,"polygons, 2 textures",105.5,fps,,,900
+guard,GLBENCH,vertex arrays,386.6,fps,,,900
+guard,GLBENCH,one light,243.3,fps,,,900
+guard,GLBENCH,three lights,108.8,fps,,,900
+guard,GLBENCH,fog,297.7,fps,,,900
+guard,GLBENCH,clipped,681.1,fps,,,900
+guard,GLBENCH,display list,253.3,fps,,,900
+guard,GLBENCH,many textures,96.6,fps,,,900
+guard,GLBENCH,many states,70.7,fps,,,900
+guard,GLBENCH,small uploads,164.4,fps,,,900
+guard,GLBENCH,large upload,154.4,fps,,,900
+guard,GLBENCH,text,139.2,fps,,,900
+guard,GLBENCH,lines,65.1,fps,,,900
+guard,GLBENCH,points,208.8,fps,,,900
+guard,GLBENCH,glDrawPixels,193.3,fps,,,900
+guard,GLBENCH,glReadPixels,25.4,fps,,,900
+guard,GLBENCH,"walls, 2 textures",67.7,fps,,,900
+guard,GLBENCH,corridors,176.6,fps,,,900
+guard,GLBENCH,crowd,77.3,fps,,,900
+guard,GLBENCH,"crowd, palettes",59.0,fps,,,900
+guard,D3BENCH dx6,tri,328448,triangles/s,14f9fb10,16,
+guard,D3BENCH dx6,tri_tex_z,291518,triangles/s,dd039fb0,16,
+guard,D3BENCH dx6,small_draws,90616,draws/s,dd039fb0,16,
+guard,D3BENCH dx6,texture_switch,70110,draws/s,d31d7ee4,16,
+guard,D3BENCH dx6,state_switch,63803,draws/s,77b2213b,16,
+guard,D3BENCH dx6,mesh,565667,triangles/s,efc2cab3,16,
+guard,D3BENCH dx6,texture_upload,20451,KB/s,adea73ef,16,
+base,D3BENCH dx6,mesh,581878,triangles/s,efc2cab3,96,
+guard,D3BENCH dx6,mesh,580637,triangles/s,efc2cab3,96,
+revdd,D3BENCH dx6,mesh,552300,triangles/s,efc2cab3,96,
